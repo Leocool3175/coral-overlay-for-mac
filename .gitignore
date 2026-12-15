@@ -1,0 +1,10 @@
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/CoralOverlay.slnx
+!/CoralOverlay.vcxproj
+!/CoralOverlay.vcxproj.filters
+!/*.cpp
+!/*.h
+!/include/

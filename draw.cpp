@@ -1,0 +1,406 @@
+#include <windows.h>
+#include <GL/gl.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <list>
+#include <vector>
+#include "draw.h"
+#include "discord_logo.h"
+#include "logger.h"
+
+#pragma comment(lib, "opengl32.lib")
+#pragma comment(lib, "gdi32.lib")
+
+namespace Draw {
+    namespace {
+        constexpr GLenum kClampToEdge = 0x812F, kTexture0 = 0x84C0, kActiveTexture = 0x84E0;
+        constexpr GLenum kCurrentProgram = 0x8B8D, kFramebuffer = 0x8D40, kFramebufferBinding = 0x8CA6;
+        constexpr GLenum kPixelUnpackBuffer = 0x88EC, kPixelUnpackBinding = 0x88EF;
+        constexpr GLenum kContextProfileMask = 0x9126, kFramebufferSrgb = 0x8DB9;
+        constexpr GLint kCoreProfileBit = 1;
+
+        using ActiveTextureFn = void(APIENTRY*)(GLenum);
+        using UseProgramFn = void(APIENTRY*)(GLuint);
+        using BindFn = void(APIENTRY*)(GLenum, GLuint);
+        ActiveTextureFn glActiveTexture_ = nullptr;
+        UseProgramFn glUseProgram_ = nullptr;
+        BindFn glBindFramebuffer_ = nullptr, glBindBuffer_ = nullptr;
+
+        template <class F> void LoadGl(F& out, const char* name) {
+            const PROC p = wglGetProcAddress(name);
+            const auto v = reinterpret_cast<INT_PTR>(p);
+            out = v >= -1 && v <= 3 ? nullptr : reinterpret_cast<F>(p);
+        }
+
+        constexpr int kSuper = 4, kFirst = 32, kLast = kDiscordLogo, kGlyphs = kLast - kFirst + 1;
+        struct FontSpec { float size; int weight; };
+        constexpr FontSpec kFonts[FontCount] = { { 13.0f, 400 }, { 14.5f, 400 }, { 14.5f, 600 }, { 21.0f, 600 } };
+
+        constexpr float kLogoSize = 1.35f;
+
+        struct Glyph { short x, y, w; };
+        struct Face { Glyph glyphs[kGlyphs][kSuper]; float advance[kGlyphs]; int height; };
+        struct Atlas { int key, size, shifts; GLuint texture; Face faces[FontCount]; };
+
+        HGLRC g_context = nullptr;
+        bool g_compatible = false;
+        std::list<Atlas> g_atlases;
+        Atlas* g_atlas = nullptr;
+
+        float g_w = 0, g_h = 0, g_ox = 0, g_oy = 0, g_scale = 1, g_alpha = 1;
+        GLint g_savedProgram = 0, g_savedFramebuffer = 0;
+
+        int ScaleKey(float scale) { return (std::max)(1, static_cast<int>(std::lround(scale * 100))); }
+
+        void DrawLogo(HDC dc, int left, int top, float side) {
+            std::vector<POINT> points;
+            for (const LogoPoint& p : kLogoPoints)
+                points.push_back({ left + std::lround(p.x * side / 2400), top + std::lround(p.y * side / 2400) });
+            SelectObject(dc, GetStockObject(WHITE_BRUSH));
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            PolyPolygon(dc, points.data(), kLogoParts, static_cast<int>(std::size(kLogoParts)));
+        }
+
+        void Bake(Atlas& atlas, float scale) {
+            atlas.size = scale > 1.2f ? 2048 : 1024;
+            atlas.shifts = scale > 2 ? 1 : kSuper;
+            std::vector<unsigned char> alpha(static_cast<size_t>(atlas.size) * atlas.size);
+
+            const int canvasW = static_cast<int>(40 * scale + 8) * kSuper, canvasH = static_cast<int>(40 * scale + 8) * kSuper;
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(info.bmiHeader);
+            info.bmiHeader.biWidth = canvasW;
+            info.bmiHeader.biHeight = -canvasH;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            void* bits = nullptr;
+            HDC dc = CreateCompatibleDC(nullptr);
+            HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            HGDIOBJ oldBitmap = bitmap ? SelectObject(dc, bitmap) : nullptr;
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+
+            int x = 1, y = 1;
+            for (int f = 0; f < FontCount; ++f) {
+                HFONT font = CreateFontW(-static_cast<int>(std::lround(kFonts[f].size * scale * kSuper)), 0, 0, 0,
+                    kFonts[f].weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                HGDIOBJ oldFont = SelectObject(dc, font);
+                TEXTMETRICW metrics{};
+                GetTextMetricsW(dc, &metrics);
+                Face& face = atlas.faces[f];
+                face.height = (std::min)(metrics.tmHeight / kSuper + 1, static_cast<LONG>(canvasH / kSuper));
+                const int baseline = (metrics.tmAscent + kSuper / 2) / kSuper;
+                const int top = baseline * kSuper - metrics.tmAscent;
+                for (int c = 0; c < kGlyphs; ++c) {
+                    const wchar_t ch = static_cast<wchar_t>(kFirst + c);
+                    SIZE size{};
+                    const float logo = kFonts[f].size * scale * kSuper * kLogoSize;
+                    if (ch == kDiscordLogo) size.cx = std::lround(logo);
+                    else GetTextExtentPoint32W(dc, &ch, 1, &size);
+                    face.advance[c] = static_cast<float>(size.cx) / kSuper;
+                    const int w = (std::min)(static_cast<int>(size.cx) / kSuper + 4, canvasW / kSuper);
+                    for (int shift = 0; shift < kSuper; ++shift) {
+                        Glyph& g = face.glyphs[c][shift];
+                        if (shift >= atlas.shifts) { g = face.glyphs[c][0]; continue; }
+                        if (x + w + 1 > atlas.size) { x = 1; y += face.height + 1; }
+                        g = { static_cast<short>(x), static_cast<short>(y), static_cast<short>(w) };
+                        if (!bits || y + face.height + 1 > atlas.size) { g.w = 0; continue; }
+                        std::memset(bits, 0, static_cast<size_t>(canvasW) * canvasH * 4);
+                        if (ch == kDiscordLogo) DrawLogo(dc, kSuper + shift, static_cast<int>(face.height * kSuper - logo) / 2, logo);
+                        else TextOutW(dc, kSuper + shift, top, &ch, 1);
+                        GdiFlush();
+                        const auto* px = static_cast<const unsigned char*>(bits);
+                        for (int gy = 0; gy < face.height; ++gy) {
+                            for (int gx = 0; gx < w; ++gx) {
+                                int sum = 0;
+                                for (int sy = 0; sy < kSuper; ++sy)
+                                    for (int sx = 0; sx < kSuper; ++sx)
+                                        sum += px[((gy * kSuper + sy) * canvasW + gx * kSuper + sx) * 4 + 1];
+                                alpha[static_cast<size_t>(y + gy) * atlas.size + x + gx] = static_cast<unsigned char>(
+                                    std::lround(255.0 * std::pow(sum / (255.0 * kSuper * kSuper), 0.75)));
+                            }
+                        }
+                        x += w + 1;
+                    }
+                }
+                x = 1;
+                y += face.height + 1;
+                SelectObject(dc, oldFont);
+                DeleteObject(font);
+            }
+            if (bitmap) {
+                SelectObject(dc, oldBitmap);
+                DeleteObject(bitmap);
+            }
+            DeleteDC(dc);
+
+            glGenTextures(1, &atlas.texture);
+            glBindTexture(GL_TEXTURE_2D, atlas.texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+            GLint unpack = 0;
+            if (glBindBuffer_) { glGetIntegerv(kPixelUnpackBinding, &unpack); glBindBuffer_(kPixelUnpackBuffer, 0); }
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, atlas.size, atlas.size, 0, GL_ALPHA, GL_UNSIGNED_BYTE, alpha.data());
+            if (glBindBuffer_) glBindBuffer_(kPixelUnpackBuffer, static_cast<GLuint>(unpack));
+        }
+
+        void UseAtlas(float scale) {
+            const int key = ScaleKey(scale);
+            if (g_atlas && g_atlas->key == key) return;
+            auto it = std::find_if(g_atlases.begin(), g_atlases.end(), [&](const Atlas& a) { return a.key == key; });
+            if (it != g_atlases.end()) {
+                g_atlases.splice(g_atlases.begin(), g_atlases, it);
+            } else {
+                while (g_atlases.size() >= 4) {
+                    glDeleteTextures(1, &g_atlases.back().texture);
+                    g_atlases.pop_back();
+                }
+                g_atlases.emplace_front();
+                g_atlases.front().key = key;
+                Bake(g_atlases.front(), key / 100.0f);
+            }
+            g_atlas = &g_atlases.front();
+        }
+
+        int GlyphIndex(char c) { return c >= kFirst && c <= kLast ? c - kFirst : '?' - kFirst; }
+
+        void SetColor(unsigned argb, float alpha = 1) {
+            glColor4f(((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f, (argb & 0xFF) / 255.0f,
+                ((argb >> 24) & 0xFF) / 255.0f * g_alpha * alpha);
+        }
+
+        struct PathPoint { float cx, cy, dx, dy; };
+        struct Path {
+            std::vector<PathPoint> points;
+            float radius;
+            void Vertex(size_t i, float offset) const {
+                const PathPoint& p = points[i % points.size()];
+                const float r = radius + offset;
+                glVertex2f(p.cx + p.dx * r, p.cy + p.dy * r);
+            }
+        };
+        Path MakePath(float x, float y, float w, float h, float r) {
+            x = g_ox + x * g_scale; y = g_oy + y * g_scale; w *= g_scale; h *= g_scale;
+            r = (std::max)(0.5f, (std::min)(r * g_scale, (std::min)(w, h) / 2));
+            const int steps = (std::max)(3, (std::min)(20, static_cast<int>(r * 0.7f) + 3));
+            const float centers[4][2] = { { x + w - r, y + r }, { x + w - r, y + h - r }, { x + r, y + h - r }, { x + r, y + r } };
+            Path path;
+            path.radius = r;
+            for (int c = 0; c < 4; ++c) {
+                for (int i = 0; i <= steps; ++i) {
+                    const float a = (c - 1 + static_cast<float>(i) / steps) * 1.57079633f;
+                    path.points.push_back({ centers[c][0], centers[c][1], std::cos(a), std::sin(a) });
+                }
+            }
+            return path;
+        }
+        void Ring(const Path& path, unsigned color, float inner, float innerAlpha, float outer, float outerAlpha) {
+            glBegin(GL_QUAD_STRIP);
+            for (size_t i = 0; i <= path.points.size(); ++i) {
+                SetColor(color, innerAlpha); path.Vertex(i, inner);
+                SetColor(color, outerAlpha); path.Vertex(i, outer);
+            }
+            glEnd();
+        }
+    }
+
+    bool Begin(int w, int h) {
+        const HGLRC context = wglGetCurrentContext();
+        if (!context) return false;
+        if (context != g_context) {
+            g_context = context;
+            g_atlases.clear();
+            g_atlas = nullptr;
+            LoadGl(glActiveTexture_, "glActiveTexture");
+            LoadGl(glUseProgram_, "glUseProgram");
+            LoadGl(glBindFramebuffer_, "glBindFramebuffer");
+            LoadGl(glBindBuffer_, "glBindBuffer");
+            GLint profile = 0;
+            glGetIntegerv(kContextProfileMask, &profile);
+            glGetError();
+            g_compatible = !(profile & kCoreProfileBit);
+            if (!g_compatible) Log("[draw] contesto OpenGL core: questa versione di Minecraft non e' supportata");
+        }
+        if (!g_compatible) return false;
+
+        g_w = static_cast<float>(w);
+        g_h = static_cast<float>(h);
+
+        if (glUseProgram_) { glGetIntegerv(kCurrentProgram, &g_savedProgram); glUseProgram_(0); }
+        if (glBindFramebuffer_) { glGetIntegerv(kFramebufferBinding, &g_savedFramebuffer); glBindFramebuffer_(kFramebuffer, 0); }
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+        glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
+
+        if (glActiveTexture_) {
+            for (int unit = 3; unit >= 1; --unit) {
+                glActiveTexture_(kTexture0 + unit);
+                glDisable(GL_TEXTURE_2D);
+            }
+            glActiveTexture_(kTexture0);
+        }
+        glMatrixMode(GL_TEXTURE); glPushMatrix(); glLoadIdentity();
+        glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
+        glOrtho(0, w, h, 0, -1, 1);
+        glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+
+        glViewport(0, 0, w, h);
+        for (GLenum cap : { GL_DEPTH_TEST, GL_CULL_FACE, GL_LIGHTING, GL_FOG, GL_ALPHA_TEST, GL_SCISSOR_TEST,
+                GL_STENCIL_TEST, GL_COLOR_LOGIC_OP, GL_TEXTURE_2D, GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T,
+                static_cast<int>(kFramebufferSrgb) }) glDisable(cap);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glShadeModel(GL_SMOOTH);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        g_atlas = nullptr;
+        SetTransform(0, 0, 1);
+        SetAlpha(1);
+        return true;
+    }
+
+    void End() {
+        glMatrixMode(GL_MODELVIEW); glPopMatrix();
+        glMatrixMode(GL_PROJECTION); glPopMatrix();
+        glMatrixMode(GL_TEXTURE); glPopMatrix();
+        glPopClientAttrib();
+        glPopAttrib();
+        if (glBindFramebuffer_) glBindFramebuffer_(kFramebuffer, static_cast<GLuint>(g_savedFramebuffer));
+        if (glUseProgram_) glUseProgram_(static_cast<GLuint>(g_savedProgram));
+        glGetError();
+    }
+
+    void Release() {
+        if (wglGetCurrentContext() == g_context)
+            for (const Atlas& a : g_atlases) glDeleteTextures(1, &a.texture);
+        g_atlases.clear();
+        g_atlas = nullptr;
+        g_context = nullptr;
+    }
+
+    float ScreenW() { return g_w; }
+    float ScreenH() { return g_h; }
+
+    float UiScale() {
+        const float s = (std::min)(g_w / 1480.0f, g_h / 830.0f);
+        const float fit = (std::min)(g_w / 750.0f, g_h / 470.0f);
+        return std::floor((std::min)((std::max)(0.85f, (std::min)(s, 3.0f)), fit) * 20) / 20;
+    }
+
+    void SetTransform(float originX, float originY, float scale) {
+        g_ox = originX;
+        g_oy = originY;
+        g_scale = scale;
+    }
+    void SetAlpha(float alpha) { g_alpha = alpha; }
+
+    void RoundRect(float x, float y, float w, float h, float r, unsigned color) {
+        if (w <= 0 || h <= 0) return;
+        const Path path = MakePath(x, y, w, h, r);
+        SetColor(color);
+        glBegin(GL_POLYGON);
+        for (size_t i = 0; i < path.points.size(); ++i) path.Vertex(i, -0.5f);
+        glEnd();
+        Ring(path, color, -0.5f, 1, 0.5f, 0);
+    }
+
+    void RoundOutline(float x, float y, float w, float h, float r, float thickness, unsigned color) {
+        const Path path = MakePath(x, y, w, h, r);
+        const float t = (std::max)(1.0f, thickness * g_scale);
+        Ring(path, color, -0.5f, 1, 0.5f, 0);
+        if (t > 1) Ring(path, color, 0.5f - t, 1, -0.5f, 1);
+        Ring(path, color, -0.5f - t, 0, 0.5f - t, 1);
+    }
+
+    void Shadow(float x, float y, float w, float h, float r, float size, unsigned color) {
+        const Path path = MakePath(x, y, w, h, r);
+        const float s = size * g_scale;
+        Ring(path, color, 0, 1, s * 0.25f, 0.5f);
+        Ring(path, color, s * 0.25f, 0.5f, s * 0.6f, 0.13f);
+        Ring(path, color, s * 0.6f, 0.13f, s, 0);
+    }
+
+    void Gradient(float x, float y, float w, float h, unsigned tl, unsigned tr, unsigned br, unsigned bl) {
+        const float x0 = g_ox + x * g_scale, y0 = g_oy + y * g_scale, x1 = x0 + w * g_scale, y1 = y0 + h * g_scale;
+        glBegin(GL_QUADS);
+        SetColor(tl); glVertex2f(x0, y0);
+        SetColor(tr); glVertex2f(x1, y0);
+        SetColor(br); glVertex2f(x1, y1);
+        SetColor(bl); glVertex2f(x0, y1);
+        glEnd();
+    }
+
+    void Line(float x0, float y0, float x1, float y1, float thickness, unsigned color) {
+        x0 = g_ox + x0 * g_scale; y0 = g_oy + y0 * g_scale; x1 = g_ox + x1 * g_scale; y1 = g_oy + y1 * g_scale;
+        const float len = std::hypot(x1 - x0, y1 - y0);
+        if (len <= 0) return;
+        const float half = (std::max)(1.0f, thickness * g_scale) / 2;
+        const float nx = -(y1 - y0) / len, ny = (x1 - x0) / len;
+        const float offsets[4] = { -half - 0.5f, -half + 0.5f, half - 0.5f, half + 0.5f };
+        glBegin(GL_QUAD_STRIP);
+        for (int i = 0; i < 4; ++i) {
+            SetColor(color, i == 0 || i == 3 ? 0.0f : 1.0f);
+            glVertex2f(x0 + nx * offsets[i], y0 + ny * offsets[i]);
+            glVertex2f(x1 + nx * offsets[i], y1 + ny * offsets[i]);
+        }
+        glEnd();
+    }
+
+    void Text(Font font, const std::string& text, float x, float y, unsigned color, Align align) {
+        UseAtlas(g_scale);
+        const Face& face = g_atlas->faces[font];
+        if (align != Left) x -= TextWidth(font, text) * (align == Center ? 0.5f : 1.0f);
+        float px = g_ox + x * g_scale;
+        const float py = std::round(g_oy + y * g_scale), size = static_cast<float>(g_atlas->size);
+
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, g_atlas->texture);
+        SetColor(color);
+        glBegin(GL_QUADS);
+        for (char ch : text) {
+            const int index = GlyphIndex(ch);
+            const int steps = (std::max)(0, static_cast<int>(std::lround(px * g_atlas->shifts)));
+            const Glyph& g = face.glyphs[index][steps % g_atlas->shifts];
+            const float gx = static_cast<float>(steps / g_atlas->shifts) - 1;
+            const float u0 = g.x / size, v0 = g.y / size, u1 = (g.x + g.w) / size, v1 = (g.y + face.height) / size;
+            glTexCoord2f(u0, v0); glVertex2f(gx, py);
+            glTexCoord2f(u1, v0); glVertex2f(gx + g.w, py);
+            glTexCoord2f(u1, v1); glVertex2f(gx + g.w, py + face.height);
+            glTexCoord2f(u0, v1); glVertex2f(gx, py + face.height);
+            px += face.advance[index];
+        }
+        glEnd();
+        glDisable(GL_TEXTURE_2D);
+    }
+
+    float TextWidth(Font font, const std::string& text) {
+        UseAtlas(g_scale);
+        float w = 0;
+        for (char ch : text) w += g_atlas->faces[font].advance[GlyphIndex(ch)];
+        return w / g_scale;
+    }
+
+    float TextHeight(Font font) {
+        UseAtlas(g_scale);
+        return g_atlas->faces[font].height / g_scale;
+    }
+
+    unsigned WithAlpha(unsigned color, unsigned alpha) { return (alpha << 24) | (color & 0xFFFFFFu); }
+
+    unsigned Mix(unsigned a, unsigned b, float t) {
+        unsigned out = 0;
+        for (int shift = 0; shift < 32; shift += 8) {
+            const float ca = static_cast<float>((a >> shift) & 0xFF), cb = static_cast<float>((b >> shift) & 0xFF);
+            out |= static_cast<unsigned>(std::lround(ca + (cb - ca) * t)) << shift;
+        }
+        return out;
+    }
+}
