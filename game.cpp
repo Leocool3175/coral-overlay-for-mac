@@ -4,7 +4,9 @@
 #include "game.h"
 #include "java.h"
 #include "logger.h"
+#include "modern.h"
 #include "name_tag.h"
+#include "screen_class.h"
 
 namespace Game {
     namespace {
@@ -31,6 +33,7 @@ namespace Game {
         constexpr const char* kMenuClassName = "CoralOverlayMenu";
         constexpr jint kStatic = 0x0008;
 
+        bool g_modern = false;
         jclass g_minecraft = nullptr, g_guiChat = nullptr, g_menu = nullptr;
         jfieldID g_instance = nullptr, g_currentScreen = nullptr;
         jmethodID g_displayScreen = nullptr, g_getNetHandler = nullptr, g_getPlayers = nullptr;
@@ -108,42 +111,6 @@ namespace Game {
             return found;
         }
 
-        std::string MenuBytecode(const char* superName) {
-            std::string b;
-            auto u1 = [&](int v) { b += static_cast<char>(v); };
-            auto u2 = [&](int v) { u1(v >> 8); u1(v); };
-            auto u4 = [&](int v) { u2(v >> 16); u2(v); };
-            auto utf = [&](const char* s) { u1(1); u2(static_cast<int>(std::strlen(s))); b += s; };
-            const char* const pauseNames[] = { "d", "func_73868_f", "doesGuiPauseGame" };
-
-            u4(static_cast<int>(0xCAFEBABE)); u2(0); u2(50);
-            u2(14);
-            utf(kMenuClassName);
-            u1(7); u2(1);
-            utf(superName);
-            u1(7); u2(3);
-            utf("<init>"); utf("()V");
-            utf("Code");
-            u1(12); u2(5); u2(6);
-            u1(10); u2(4); u2(8);
-            utf("()Z");
-            for (const char* n : pauseNames) utf(n);
-
-            u2(0x0021); u2(2); u2(4); u2(0); u2(0);
-            auto method = [&](int name, int desc, int stack, std::initializer_list<int> code) {
-                u2(1); u2(name); u2(desc); u2(1);
-                u2(7); u4(12 + static_cast<int>(code.size())); u2(stack); u2(1);
-                u4(static_cast<int>(code.size()));
-                for (int c : code) u1(c);
-                u2(0); u2(0);
-            };
-            u2(4);
-            method(5, 6, 1, { 0x2A, 0xB7, 0, 9, 0xB1 });
-            for (int i = 0; i < 3; ++i) method(11 + i, 10, 1, { 0x03, 0xAC });
-            u2(0);
-            return b;
-        }
-
         std::string ToString(JNIEnv* env, jstring s) {
             if (!s) return {};
             const char* c = env->GetStringUTFChars(s, nullptr);
@@ -204,6 +171,12 @@ namespace Game {
     }
 
     Status Init(JNIEnv* env) {
+        switch (Modern::Init(env)) {
+        case Modern::Result::Ready: g_modern = true; return Status::Ready;
+        case Modern::Result::NotLoaded: return Status::NotLoaded;
+        case Modern::Result::Unsupported: return Status::Unsupported;
+        case Modern::Result::NotModern: break;
+        }
         jclass minecraft = nullptr;
         const ClassNames* names = FindMinecraft(env, minecraft);
         if (!names) return Status::NotLoaded;
@@ -286,7 +259,8 @@ namespace Game {
             if (names->Is17() ? !g_teamOf : !g_infoDisplayName || !g_infoTeam) Log("[game] gradi e colori dei nomi non disponibili del tutto");
         }
         if (ok) {
-            const std::string code = MenuBytecode(names->guiScreen);
+            const std::string code = ScreenClassBytes(kMenuClassName, names->guiScreen, "()V",
+                { "d", "func_73868_f", "doesGuiPauseGame" });
             jclass menu = env->DefineClass(kMenuClassName, loader, reinterpret_cast<const jbyte*>(code.data()),
                 static_cast<jsize>(code.size()));
             if (Java::ClearException(env) || !menu) menu = load(kMenuClassName);
@@ -305,6 +279,7 @@ namespace Game {
     }
 
     void Release(JNIEnv* env) {
+        if (g_modern) { Modern::Release(env); return; }
         for (jclass* ref : { &g_minecraft, &g_guiChat, &g_menu }) {
             if (*ref) env->DeleteGlobalRef(*ref);
             *ref = nullptr;
@@ -312,6 +287,7 @@ namespace Game {
     }
 
     Screen CurrentScreen(JNIEnv* env) {
+        if (g_modern) return Modern::CurrentScreen(env);
         jobject mc = Instance(env);
         if (!mc) return Screen::Other;
         jobject screen = env->GetObjectField(mc, g_currentScreen);
@@ -326,6 +302,7 @@ namespace Game {
     }
 
     void OpenMenu(JNIEnv* env) {
+        if (g_modern) return Modern::OpenMenu(env);
         jobject screen = env->NewObject(g_menu, g_menuCtor);
         if (Java::ClearException(env) || !screen) {
             Log("[game] impossibile creare la schermata del menu");
@@ -335,9 +312,13 @@ namespace Game {
         env->DeleteLocalRef(screen);
     }
 
-    void CloseScreen(JNIEnv* env) { Display(env, nullptr); }
+    void CloseScreen(JNIEnv* env) {
+        if (g_modern) return Modern::CloseScreen(env);
+        Display(env, nullptr);
+    }
 
     std::vector<Player> OnlinePlayers(JNIEnv* env) {
+        if (g_modern) return Modern::OnlinePlayers(env);
         std::vector<Player> online;
         if (env->PushLocalFrame(16) != JNI_OK) { env->ExceptionClear(); return online; }
         jobject mc = Instance(env);
@@ -405,6 +386,7 @@ namespace Game {
     }
 
     std::string SelfName(JNIEnv* env) {
+        if (g_modern) return Modern::SelfName(env);
         if (env->PushLocalFrame(8) != JNI_OK) { env->ExceptionClear(); return {}; }
         jobject mc = Instance(env);
         jobject session = mc ? env->CallObjectMethod(mc, g_getSession) : nullptr;

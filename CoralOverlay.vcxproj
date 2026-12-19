@@ -95,10 +95,13 @@
     <ClCompile Include="draw.cpp" />
     <ClCompile Include="frame.cpp" />
     <ClCompile Include="game.cpp" />
+    <ClCompile Include="http.cpp" />
     <ClCompile Include="input.cpp" />
     <ClCompile Include="java.cpp" />
     <ClCompile Include="logger.cpp" />
+    <ClCompile Include="mappings.cpp" />
     <ClCompile Include="menu.cpp" />
+    <ClCompile Include="modern.cpp" />
     <ClCompile Include="name_tag.cpp" />
     <ClCompile Include="overlay.cpp" />
     <ClCompile Include="render_hook.cpp" />
@@ -111,13 +114,17 @@
     <ClInclude Include="draw.h" />
     <ClInclude Include="frame.h" />
     <ClInclude Include="game.h" />
+    <ClInclude Include="http.h" />
     <ClInclude Include="input.h" />
     <ClInclude Include="java.h" />
     <ClInclude Include="logger.h" />
+    <ClInclude Include="mappings.h" />
     <ClInclude Include="menu.h" />
+    <ClInclude Include="modern.h" />
     <ClInclude Include="name_tag.h" />
     <ClInclude Include="overlay.h" />
     <ClInclude Include="render_hook.h" />
+    <ClInclude Include="screen_class.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

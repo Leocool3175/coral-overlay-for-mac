@@ -22,7 +22,7 @@ static DWORD WINAPI Worker(LPVOID module) {
     }
     Java::Detach();
     if (status == Game::Status::Unsupported) {
-        Log("[coral] versione non supportata: serve Minecraft 1.8.9 o 1.7.10");
+        Log("[coral] versione non supportata: funziona con 1.7.10, 1.8.9 e dalla 1.14.4 in poi");
         return 0;
     }
 

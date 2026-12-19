@@ -2,6 +2,7 @@
 #include <GL/gl.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <list>
 #include <vector>
@@ -19,13 +20,49 @@ namespace Draw {
         constexpr GLenum kPixelUnpackBuffer = 0x88EC, kPixelUnpackBinding = 0x88EF;
         constexpr GLenum kContextProfileMask = 0x9126, kFramebufferSrgb = 0x8DB9;
         constexpr GLint kCoreProfileBit = 1;
+        constexpr GLenum kDrawFramebuffer = 0x8CA9, kVertexArrayBinding = 0x85B5, kArrayBuffer = 0x8892, kArrayBufferBinding = 0x8894;
+        constexpr GLenum kStreamDraw = 0x88E0, kSamplerBinding = 0x8919, kFuncAdd = 0x8006;
+        constexpr GLenum kBlendSrcRgb = 0x80C9, kBlendDstRgb = 0x80C8, kBlendSrcAlpha = 0x80CB, kBlendDstAlpha = 0x80CA;
+        constexpr GLenum kBlendEquationRgb = 0x8009, kBlendEquationAlpha = 0x883D, kRasterizerDiscard = 0x8C89;
+        constexpr GLenum kVertexShader = 0x8B31, kFragmentShader = 0x8B30, kCompileStatus = 0x8B81, kLinkStatus = 0x8B82;
+        constexpr GLenum kR8 = 0x8229;
 
         using ActiveTextureFn = void(APIENTRY*)(GLenum);
         using UseProgramFn = void(APIENTRY*)(GLuint);
         using BindFn = void(APIENTRY*)(GLenum, GLuint);
         ActiveTextureFn glActiveTexture_ = nullptr;
         UseProgramFn glUseProgram_ = nullptr;
-        BindFn glBindFramebuffer_ = nullptr, glBindBuffer_ = nullptr;
+        BindFn glBindFramebuffer_ = nullptr, glBindBuffer_ = nullptr, glBindSampler_ = nullptr;
+
+        struct CoreGl {
+            GLuint(APIENTRY* CreateShader)(GLenum);
+            void(APIENTRY* ShaderSource)(GLuint, GLsizei, const char* const*, const GLint*);
+            void(APIENTRY* CompileShader)(GLuint);
+            void(APIENTRY* GetShaderiv)(GLuint, GLenum, GLint*);
+            void(APIENTRY* GetShaderInfoLog)(GLuint, GLsizei, GLsizei*, char*);
+            GLuint(APIENTRY* CreateProgram)();
+            void(APIENTRY* AttachShader)(GLuint, GLuint);
+            void(APIENTRY* BindAttribLocation)(GLuint, GLuint, const char*);
+            void(APIENTRY* LinkProgram)(GLuint);
+            void(APIENTRY* GetProgramiv)(GLuint, GLenum, GLint*);
+            void(APIENTRY* DeleteShader)(GLuint);
+            void(APIENTRY* DeleteProgram)(GLuint);
+            GLint(APIENTRY* GetUniformLocation)(GLuint, const char*);
+            void(APIENTRY* Uniform1i)(GLint, GLint);
+            void(APIENTRY* Uniform2f)(GLint, float, float);
+            void(APIENTRY* GenVertexArrays)(GLsizei, GLuint*);
+            void(APIENTRY* BindVertexArray)(GLuint);
+            void(APIENTRY* DeleteVertexArrays)(GLsizei, const GLuint*);
+            void(APIENTRY* GenBuffers)(GLsizei, GLuint*);
+            void(APIENTRY* DeleteBuffers)(GLsizei, const GLuint*);
+            void(APIENTRY* BufferData)(GLenum, INT_PTR, const void*, GLenum);
+            void(APIENTRY* VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
+            void(APIENTRY* EnableVertexAttribArray)(GLuint);
+            void(APIENTRY* BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
+            void(APIENTRY* BlendEquationSeparate)(GLenum, GLenum);
+        } gl_{};
+        GLuint g_program = 0, g_vao = 0, g_vbo = 0;
+        GLint g_screenUniform = -1, g_texturedUniform = -1, g_atlasUniform = -1;
 
         template <class F> void LoadGl(F& out, const char* name) {
             const PROC p = wglGetProcAddress(name);
@@ -44,12 +81,53 @@ namespace Draw {
         struct Atlas { int key, size, shifts; GLuint texture; Face faces[FontCount]; };
 
         HGLRC g_context = nullptr;
-        bool g_compatible = false;
+        bool g_compatible = false, g_core = false;
         std::list<Atlas> g_atlases;
         Atlas* g_atlas = nullptr;
 
         float g_w = 0, g_h = 0, g_ox = 0, g_oy = 0, g_scale = 1, g_alpha = 1;
         GLint g_savedProgram = 0, g_savedFramebuffer = 0;
+
+        struct Vertex { float x, y, u, v; unsigned char r, g, b, a; };
+        struct Rgba { unsigned char r, g, b, a; };
+        std::vector<Vertex> g_batch;
+        bool g_batchTextured = false;
+        GLuint g_batchTexture = 0;
+        Rgba g_color{};
+
+        void Flush() {
+            if (g_batch.empty()) return;
+            if (g_core) {
+                gl_.Uniform1i(g_texturedUniform, g_batchTextured ? 1 : 0);
+                if (g_batchTextured) glBindTexture(GL_TEXTURE_2D, g_batchTexture);
+                gl_.BufferData(kArrayBuffer, static_cast<INT_PTR>(g_batch.size() * sizeof(Vertex)), g_batch.data(), kStreamDraw);
+                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(g_batch.size()));
+            } else {
+                if (g_batchTextured) {
+                    glEnable(GL_TEXTURE_2D);
+                    glBindTexture(GL_TEXTURE_2D, g_batchTexture);
+                }
+                glBegin(GL_TRIANGLES);
+                for (const Vertex& v : g_batch) {
+                    glColor4ub(v.r, v.g, v.b, v.a);
+                    if (g_batchTextured) glTexCoord2f(v.u, v.v);
+                    glVertex2f(v.x, v.y);
+                }
+                glEnd();
+                if (g_batchTextured) glDisable(GL_TEXTURE_2D);
+            }
+            g_batch.clear();
+        }
+
+        void Use(bool textured, GLuint texture = 0) {
+            if (!g_batch.empty() && (textured != g_batchTextured || (textured && texture != g_batchTexture))) Flush();
+            g_batchTextured = textured;
+            g_batchTexture = texture;
+        }
+
+        Vertex At(float x, float y, float u = 0, float v = 0) { return { x, y, u, v, g_color.r, g_color.g, g_color.b, g_color.a }; }
+        void Triangle(const Vertex& a, const Vertex& b, const Vertex& c) { g_batch.push_back(a); g_batch.push_back(b); g_batch.push_back(c); }
+        void Quad(const Vertex& a, const Vertex& b, const Vertex& c, const Vertex& d) { Triangle(a, b, c); Triangle(a, c, d); }
 
         int ScaleKey(float scale) { return (std::max)(1, static_cast<int>(std::lround(scale * 100))); }
 
@@ -136,6 +214,7 @@ namespace Draw {
             }
             DeleteDC(dc);
 
+            Flush();
             glGenTextures(1, &atlas.texture);
             glBindTexture(GL_TEXTURE_2D, atlas.texture);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -148,7 +227,8 @@ namespace Draw {
             glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
             glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, atlas.size, atlas.size, 0, GL_ALPHA, GL_UNSIGNED_BYTE, alpha.data());
+            if (g_core) glTexImage2D(GL_TEXTURE_2D, 0, kR8, atlas.size, atlas.size, 0, GL_RED, GL_UNSIGNED_BYTE, alpha.data());
+            else glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, atlas.size, atlas.size, 0, GL_ALPHA, GL_UNSIGNED_BYTE, alpha.data());
             if (glBindBuffer_) glBindBuffer_(kPixelUnpackBuffer, static_cast<GLuint>(unpack));
         }
 
@@ -159,6 +239,7 @@ namespace Draw {
             if (it != g_atlases.end()) {
                 g_atlases.splice(g_atlases.begin(), g_atlases, it);
             } else {
+                Flush();
                 while (g_atlases.size() >= 4) {
                     glDeleteTextures(1, &g_atlases.back().texture);
                     g_atlases.pop_back();
@@ -173,18 +254,19 @@ namespace Draw {
         int GlyphIndex(char c) { return c >= kFirst && c <= kLast ? c - kFirst : '?' - kFirst; }
 
         void SetColor(unsigned argb, float alpha = 1) {
-            glColor4f(((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f, (argb & 0xFF) / 255.0f,
-                ((argb >> 24) & 0xFF) / 255.0f * g_alpha * alpha);
+            const float a = ((argb >> 24) & 0xFF) * g_alpha * alpha;
+            g_color = { static_cast<unsigned char>((argb >> 16) & 0xFF), static_cast<unsigned char>((argb >> 8) & 0xFF),
+                static_cast<unsigned char>(argb & 0xFF), static_cast<unsigned char>(std::lround((std::clamp)(a, 0.0f, 255.0f))) };
         }
 
         struct PathPoint { float cx, cy, dx, dy; };
         struct Path {
             std::vector<PathPoint> points;
             float radius;
-            void Vertex(size_t i, float offset) const {
+            Draw::Vertex At(size_t i, float offset) const {
                 const PathPoint& p = points[i % points.size()];
                 const float r = radius + offset;
-                glVertex2f(p.cx + p.dx * r, p.cy + p.dy * r);
+                return Draw::At(p.cx + p.dx * r, p.cy + p.dy * r);
             }
         };
         Path MakePath(float x, float y, float w, float h, float r) {
@@ -203,12 +285,191 @@ namespace Draw {
             return path;
         }
         void Ring(const Path& path, unsigned color, float inner, float innerAlpha, float outer, float outerAlpha) {
-            glBegin(GL_QUAD_STRIP);
-            for (size_t i = 0; i <= path.points.size(); ++i) {
-                SetColor(color, innerAlpha); path.Vertex(i, inner);
-                SetColor(color, outerAlpha); path.Vertex(i, outer);
+            Use(false);
+            SetColor(color, innerAlpha); Vertex a = path.At(0, inner);
+            SetColor(color, outerAlpha); Vertex b = path.At(0, outer);
+            for (size_t i = 1; i <= path.points.size(); ++i) {
+                SetColor(color, innerAlpha); const Vertex c = path.At(i, inner);
+                SetColor(color, outerAlpha); const Vertex d = path.At(i, outer);
+                Quad(a, b, d, c);
+                a = c;
+                b = d;
             }
-            glEnd();
+        }
+
+        struct CoreState {
+            GLint program, vao, buffer, activeTexture, texture, sampler, framebuffer, viewport[4];
+            GLint blend[6], unpack[5];
+            GLboolean colorMask[4];
+            GLboolean enabled[9];
+        } g_saved{};
+        constexpr GLenum kCoreCaps[9] = { GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_STENCIL_TEST,
+            kFramebufferSrgb, GL_COLOR_LOGIC_OP, GL_POLYGON_OFFSET_FILL, kRasterizerDiscard };
+        constexpr GLenum kUnpack[5] = { GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_PIXELS,
+            kPixelUnpackBinding };
+
+        const char* const kVertexSource = R"(#version 150
+in vec2 pos;
+in vec2 uv;
+in vec4 color;
+uniform vec2 screen;
+out vec2 vUv;
+out vec4 vColor;
+void main() {
+    vUv = uv;
+    vColor = color;
+    gl_Position = vec4(pos.x / screen.x * 2.0 - 1.0, 1.0 - pos.y / screen.y * 2.0, 0.0, 1.0);
+})";
+        const char* const kFragmentSource = R"(#version 150
+in vec2 vUv;
+in vec4 vColor;
+uniform sampler2D atlas;
+uniform int textured;
+out vec4 outColor;
+void main() {
+    float coverage = textured != 0 ? texture(atlas, vUv).r : 1.0;
+    outColor = vec4(vColor.rgb, vColor.a * coverage);
+})";
+
+        template <class F> bool LoadAll(F& out, const char* name) { LoadGl(out, name); return out != nullptr; }
+
+        bool LoadCore() {
+            bool ok = true;
+            ok &= LoadAll(gl_.CreateShader, "glCreateShader");
+            ok &= LoadAll(gl_.ShaderSource, "glShaderSource");
+            ok &= LoadAll(gl_.CompileShader, "glCompileShader");
+            ok &= LoadAll(gl_.GetShaderiv, "glGetShaderiv");
+            ok &= LoadAll(gl_.GetShaderInfoLog, "glGetShaderInfoLog");
+            ok &= LoadAll(gl_.CreateProgram, "glCreateProgram");
+            ok &= LoadAll(gl_.AttachShader, "glAttachShader");
+            ok &= LoadAll(gl_.BindAttribLocation, "glBindAttribLocation");
+            ok &= LoadAll(gl_.LinkProgram, "glLinkProgram");
+            ok &= LoadAll(gl_.GetProgramiv, "glGetProgramiv");
+            ok &= LoadAll(gl_.DeleteShader, "glDeleteShader");
+            ok &= LoadAll(gl_.DeleteProgram, "glDeleteProgram");
+            ok &= LoadAll(gl_.GetUniformLocation, "glGetUniformLocation");
+            ok &= LoadAll(gl_.Uniform1i, "glUniform1i");
+            ok &= LoadAll(gl_.Uniform2f, "glUniform2f");
+            ok &= LoadAll(gl_.GenVertexArrays, "glGenVertexArrays");
+            ok &= LoadAll(gl_.BindVertexArray, "glBindVertexArray");
+            ok &= LoadAll(gl_.DeleteVertexArrays, "glDeleteVertexArrays");
+            ok &= LoadAll(gl_.GenBuffers, "glGenBuffers");
+            ok &= LoadAll(gl_.DeleteBuffers, "glDeleteBuffers");
+            ok &= LoadAll(gl_.BufferData, "glBufferData");
+            ok &= LoadAll(gl_.VertexAttribPointer, "glVertexAttribPointer");
+            ok &= LoadAll(gl_.EnableVertexAttribArray, "glEnableVertexAttribArray");
+            ok &= LoadAll(gl_.BlendFuncSeparate, "glBlendFuncSeparate");
+            ok &= LoadAll(gl_.BlendEquationSeparate, "glBlendEquationSeparate");
+            return ok && glActiveTexture_ && glUseProgram_ && glBindFramebuffer_ && glBindBuffer_;
+        }
+
+        GLuint Compile(GLenum type, const char* source) {
+            const GLuint shader = gl_.CreateShader(type);
+            gl_.ShaderSource(shader, 1, &source, nullptr);
+            gl_.CompileShader(shader);
+            GLint done = 0;
+            gl_.GetShaderiv(shader, kCompileStatus, &done);
+            if (!done) {
+                char text[512] = {};
+                gl_.GetShaderInfoLog(shader, sizeof(text) - 1, nullptr, text);
+                Log(std::string("[draw] shader non compilato: ") + text);
+                gl_.DeleteShader(shader);
+                return 0;
+            }
+            return shader;
+        }
+
+        bool CreateCoreObjects() {
+            const GLuint vs = Compile(kVertexShader, kVertexSource), fs = Compile(kFragmentShader, kFragmentSource);
+            if (vs && fs) {
+                g_program = gl_.CreateProgram();
+                gl_.AttachShader(g_program, vs);
+                gl_.AttachShader(g_program, fs);
+                gl_.BindAttribLocation(g_program, 0, "pos");
+                gl_.BindAttribLocation(g_program, 1, "uv");
+                gl_.BindAttribLocation(g_program, 2, "color");
+                gl_.LinkProgram(g_program);
+                GLint linked = 0;
+                gl_.GetProgramiv(g_program, kLinkStatus, &linked);
+                if (!linked) {
+                    Log("[draw] shader non collegato");
+                    gl_.DeleteProgram(g_program);
+                    g_program = 0;
+                }
+            }
+            if (vs) gl_.DeleteShader(vs);
+            if (fs) gl_.DeleteShader(fs);
+            if (!g_program) return false;
+            g_screenUniform = gl_.GetUniformLocation(g_program, "screen");
+            g_texturedUniform = gl_.GetUniformLocation(g_program, "textured");
+            g_atlasUniform = gl_.GetUniformLocation(g_program, "atlas");
+
+            GLint vao = 0, buffer = 0;
+            glGetIntegerv(kVertexArrayBinding, &vao);
+            glGetIntegerv(kArrayBufferBinding, &buffer);
+            gl_.GenVertexArrays(1, &g_vao);
+            gl_.GenBuffers(1, &g_vbo);
+            gl_.BindVertexArray(g_vao);
+            glBindBuffer_(kArrayBuffer, g_vbo);
+            gl_.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, x)));
+            gl_.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, u)));
+            gl_.VertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, r)));
+            for (GLuint i = 0; i < 3; ++i) gl_.EnableVertexAttribArray(i);
+            gl_.BindVertexArray(static_cast<GLuint>(vao));
+            glBindBuffer_(kArrayBuffer, static_cast<GLuint>(buffer));
+            glGetError();
+            return true;
+        }
+
+        void BeginCore(int w, int h) {
+            CoreState& s = g_saved;
+            glGetIntegerv(kCurrentProgram, &s.program);
+            glGetIntegerv(kVertexArrayBinding, &s.vao);
+            glGetIntegerv(kArrayBufferBinding, &s.buffer);
+            glGetIntegerv(kActiveTexture, &s.activeTexture);
+            glActiveTexture_(kTexture0);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &s.texture);
+            s.sampler = 0;
+            if (glBindSampler_) glGetIntegerv(kSamplerBinding, &s.sampler);
+            glGetIntegerv(kFramebufferBinding, &s.framebuffer);
+            glGetIntegerv(GL_VIEWPORT, s.viewport);
+            const GLenum blend[6] = { kBlendSrcRgb, kBlendDstRgb, kBlendSrcAlpha, kBlendDstAlpha, kBlendEquationRgb, kBlendEquationAlpha };
+            for (int i = 0; i < 6; ++i) glGetIntegerv(blend[i], &s.blend[i]);
+            for (int i = 0; i < 5; ++i) glGetIntegerv(kUnpack[i], &s.unpack[i]);
+            glGetBooleanv(GL_COLOR_WRITEMASK, s.colorMask);
+            for (int i = 0; i < 9; ++i) s.enabled[i] = glIsEnabled(kCoreCaps[i]);
+
+            glBindFramebuffer_(kDrawFramebuffer, 0);
+            glViewport(0, 0, w, h);
+            for (int i = 1; i < 9; ++i) glDisable(kCoreCaps[i]);
+            glEnable(GL_BLEND);
+            gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            gl_.BlendEquationSeparate(kFuncAdd, kFuncAdd);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            if (glBindSampler_) glBindSampler_(0, 0);
+            glUseProgram_(g_program);
+            gl_.BindVertexArray(g_vao);
+            glBindBuffer_(kArrayBuffer, g_vbo);
+            gl_.Uniform2f(g_screenUniform, static_cast<float>(w), static_cast<float>(h));
+            gl_.Uniform1i(g_atlasUniform, 0);
+        }
+
+        void EndCore() {
+            const CoreState& s = g_saved;
+            for (int i = 0; i < 9; ++i) (s.enabled[i] ? glEnable : glDisable)(kCoreCaps[i]);
+            gl_.BlendFuncSeparate(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
+            gl_.BlendEquationSeparate(s.blend[4], s.blend[5]);
+            glColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+            for (int i = 0; i < 4; ++i) glPixelStorei(kUnpack[i], s.unpack[i]);
+            glBindBuffer_(kPixelUnpackBuffer, static_cast<GLuint>(s.unpack[4]));
+            glViewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+            glBindFramebuffer_(kDrawFramebuffer, static_cast<GLuint>(s.framebuffer));
+            if (glBindSampler_) glBindSampler_(0, static_cast<GLuint>(s.sampler));
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(s.texture));
+            glActiveTexture_(static_cast<GLenum>(s.activeTexture));
+            glBindBuffer_(kArrayBuffer, static_cast<GLuint>(s.buffer));
+            gl_.BindVertexArray(static_cast<GLuint>(s.vao));
+            glUseProgram_(static_cast<GLuint>(s.program));
         }
     }
 
@@ -219,21 +480,32 @@ namespace Draw {
             g_context = context;
             g_atlases.clear();
             g_atlas = nullptr;
+            g_program = g_vao = g_vbo = 0;
             LoadGl(glActiveTexture_, "glActiveTexture");
             LoadGl(glUseProgram_, "glUseProgram");
             LoadGl(glBindFramebuffer_, "glBindFramebuffer");
             LoadGl(glBindBuffer_, "glBindBuffer");
+            LoadGl(glBindSampler_, "glBindSampler");
             GLint profile = 0;
             glGetIntegerv(kContextProfileMask, &profile);
             glGetError();
-            g_compatible = !(profile & kCoreProfileBit);
-            if (!g_compatible) Log("[draw] contesto OpenGL core: questa versione di Minecraft non e' supportata");
+            g_core = (profile & kCoreProfileBit) != 0;
+            g_compatible = !g_core || (LoadCore() && CreateCoreObjects());
+            if (g_core) Log(g_compatible ? "[draw] contesto OpenGL core: disegno con lo shader"
+                : "[draw] contesto OpenGL core: impossibile preparare il disegno");
         }
         if (!g_compatible) return false;
 
         g_w = static_cast<float>(w);
         g_h = static_cast<float>(h);
-
+        g_batch.clear();
+        g_atlas = nullptr;
+        SetTransform(0, 0, 1);
+        SetAlpha(1);
+        if (g_core) {
+            BeginCore(w, h);
+            return true;
+        }
         if (glUseProgram_) { glGetIntegerv(kCurrentProgram, &g_savedProgram); glUseProgram_(0); }
         if (glBindFramebuffer_) { glGetIntegerv(kFramebufferBinding, &g_savedFramebuffer); glBindFramebuffer_(kFramebuffer, 0); }
         glPushAttrib(GL_ALL_ATTRIB_BITS);
@@ -261,13 +533,16 @@ namespace Draw {
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-        g_atlas = nullptr;
-        SetTransform(0, 0, 1);
-        SetAlpha(1);
         return true;
     }
 
     void End() {
+        Flush();
+        if (g_core) {
+            EndCore();
+            glGetError();
+            return;
+        }
         glMatrixMode(GL_MODELVIEW); glPopMatrix();
         glMatrixMode(GL_PROJECTION); glPopMatrix();
         glMatrixMode(GL_TEXTURE); glPopMatrix();
@@ -279,8 +554,13 @@ namespace Draw {
     }
 
     void Release() {
-        if (wglGetCurrentContext() == g_context)
+        if (wglGetCurrentContext() == g_context) {
             for (const Atlas& a : g_atlases) glDeleteTextures(1, &a.texture);
+            if (g_program) gl_.DeleteProgram(g_program);
+            if (g_vbo) gl_.DeleteBuffers(1, &g_vbo);
+            if (g_vao) gl_.DeleteVertexArrays(1, &g_vao);
+        }
+        g_program = g_vao = g_vbo = 0;
         g_atlases.clear();
         g_atlas = nullptr;
         g_context = nullptr;
@@ -305,10 +585,10 @@ namespace Draw {
     void RoundRect(float x, float y, float w, float h, float r, unsigned color) {
         if (w <= 0 || h <= 0) return;
         const Path path = MakePath(x, y, w, h, r);
+        Use(false);
         SetColor(color);
-        glBegin(GL_POLYGON);
-        for (size_t i = 0; i < path.points.size(); ++i) path.Vertex(i, -0.5f);
-        glEnd();
+        const Vertex first = path.At(0, -0.5f);
+        for (size_t i = 1; i + 1 < path.points.size(); ++i) Triangle(first, path.At(i, -0.5f), path.At(i + 1, -0.5f));
         Ring(path, color, -0.5f, 1, 0.5f, 0);
     }
 
@@ -330,12 +610,12 @@ namespace Draw {
 
     void Gradient(float x, float y, float w, float h, unsigned tl, unsigned tr, unsigned br, unsigned bl) {
         const float x0 = g_ox + x * g_scale, y0 = g_oy + y * g_scale, x1 = x0 + w * g_scale, y1 = y0 + h * g_scale;
-        glBegin(GL_QUADS);
-        SetColor(tl); glVertex2f(x0, y0);
-        SetColor(tr); glVertex2f(x1, y0);
-        SetColor(br); glVertex2f(x1, y1);
-        SetColor(bl); glVertex2f(x0, y1);
-        glEnd();
+        Use(false);
+        SetColor(tl); const Vertex a = At(x0, y0);
+        SetColor(tr); const Vertex b = At(x1, y0);
+        SetColor(br); const Vertex c = At(x1, y1);
+        SetColor(bl); const Vertex d = At(x0, y1);
+        Quad(a, b, c, d);
     }
 
     void Line(float x0, float y0, float x1, float y1, float thickness, unsigned color) {
@@ -345,13 +625,15 @@ namespace Draw {
         const float half = (std::max)(1.0f, thickness * g_scale) / 2;
         const float nx = -(y1 - y0) / len, ny = (x1 - x0) / len;
         const float offsets[4] = { -half - 0.5f, -half + 0.5f, half - 0.5f, half + 0.5f };
-        glBegin(GL_QUAD_STRIP);
+        Use(false);
+        Vertex prev[2]{};
         for (int i = 0; i < 4; ++i) {
             SetColor(color, i == 0 || i == 3 ? 0.0f : 1.0f);
-            glVertex2f(x0 + nx * offsets[i], y0 + ny * offsets[i]);
-            glVertex2f(x1 + nx * offsets[i], y1 + ny * offsets[i]);
+            const Vertex start = At(x0 + nx * offsets[i], y0 + ny * offsets[i]), end = At(x1 + nx * offsets[i], y1 + ny * offsets[i]);
+            if (i > 0) Quad(prev[0], prev[1], end, start);
+            prev[0] = start;
+            prev[1] = end;
         }
-        glEnd();
     }
 
     void Text(Font font, const std::string& text, float x, float y, unsigned color, Align align) {
@@ -361,24 +643,18 @@ namespace Draw {
         float px = g_ox + x * g_scale;
         const float py = std::round(g_oy + y * g_scale), size = static_cast<float>(g_atlas->size);
 
-        glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, g_atlas->texture);
+        Use(true, g_atlas->texture);
         SetColor(color);
-        glBegin(GL_QUADS);
         for (char ch : text) {
             const int index = GlyphIndex(ch);
             const int steps = (std::max)(0, static_cast<int>(std::lround(px * g_atlas->shifts)));
             const Glyph& g = face.glyphs[index][steps % g_atlas->shifts];
             const float gx = static_cast<float>(steps / g_atlas->shifts) - 1;
             const float u0 = g.x / size, v0 = g.y / size, u1 = (g.x + g.w) / size, v1 = (g.y + face.height) / size;
-            glTexCoord2f(u0, v0); glVertex2f(gx, py);
-            glTexCoord2f(u1, v0); glVertex2f(gx + g.w, py);
-            glTexCoord2f(u1, v1); glVertex2f(gx + g.w, py + face.height);
-            glTexCoord2f(u0, v1); glVertex2f(gx, py + face.height);
+            Quad(At(gx, py, u0, v0), At(gx + g.w, py, u1, v0), At(gx + g.w, py + face.height, u1, v1),
+                At(gx, py + face.height, u0, v1));
             px += face.advance[index];
         }
-        glEnd();
-        glDisable(GL_TEXTURE_2D);
     }
 
     float TextWidth(Font font, const std::string& text) {
