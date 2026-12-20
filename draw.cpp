@@ -10,6 +10,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #ifndef APIENTRY
 #define APIENTRY
 #endif
@@ -84,16 +85,95 @@ namespace Draw {
             const auto v = reinterpret_cast<INT_PTR>(p);
             out = v >= -1 && v <= 3 ? nullptr : reinterpret_cast<F>(p);
         }
+#define GL_BASE(fn) gl##fn
 #else
-        using GlContext = CGLContextObj;
-        GlContext CurrentGlContext() { return CGLGetCurrentContext(); }
+        struct BaseGl {
+            void(APIENTRY* GetIntegerv)(GLenum, GLint*);
+            void(APIENTRY* GetBooleanv)(GLenum, GLboolean*);
+            GLboolean(APIENTRY* IsEnabled)(GLenum);
+            GLenum(APIENTRY* GetError)();
+            const GLubyte*(APIENTRY* GetString)(GLenum);
+            void(APIENTRY* Enable)(GLenum);
+            void(APIENTRY* Disable)(GLenum);
+            void(APIENTRY* Viewport)(GLint, GLint, GLsizei, GLsizei);
+            void(APIENTRY* ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
+            void(APIENTRY* PixelStorei)(GLenum, GLint);
+            void(APIENTRY* GenTextures)(GLsizei, GLuint*);
+            void(APIENTRY* DeleteTextures)(GLsizei, const GLuint*);
+            void(APIENTRY* BindTexture)(GLenum, GLuint);
+            void(APIENTRY* TexParameteri)(GLenum, GLenum, GLint);
+            void(APIENTRY* TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
+            void(APIENTRY* DrawArrays)(GLenum, GLint, GLsizei);
+        } bgl_{};
+
+        void* g_glLib = nullptr;
+        bool g_usingGla = false;
+
+        void* FindGlaLib() {
+            const uint32_t count = _dyld_image_count();
+            for (uint32_t i = 0; i < count; ++i) {
+                const char* name = _dyld_get_image_name(i);
+                if (name && std::strstr(name, "libgla")) {
+                    if (void* h = dlopen(name, RTLD_NOLOAD | RTLD_LAZY)) return h;
+                }
+            }
+            return nullptr;
+        }
+
+        void* ActiveGlLib() {
+            if (g_glLib) return g_glLib;
+            if (void* gla = FindGlaLib()) {
+                g_glLib = gla;
+                g_usingGla = true;
+                Log("[draw] rilevata libgla.dylib (OpenGL su Metal)");
+                return g_glLib;
+            }
+            g_glLib = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_LAZY | RTLD_LOCAL);
+            return g_glLib;
+        }
 
         template <class F> void LoadGl(F& out, const char* name) {
-            static void* glLib = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_LAZY | RTLD_LOCAL);
-            void* sym = glLib ? dlsym(glLib, name) : nullptr;
+            void* lib = ActiveGlLib();
+            void* sym = lib ? dlsym(lib, name) : nullptr;
             if (!sym) sym = dlsym(RTLD_DEFAULT, name);
             out = reinterpret_cast<F>(sym);
         }
+
+        bool EnsureBaseGl() {
+            if (bgl_.GetIntegerv) return true;
+            ActiveGlLib();
+            bool ok = true;
+            auto load = [&](auto& out, const char* name) { LoadGl(out, name); ok &= (out != nullptr); };
+            load(bgl_.GetIntegerv, "glGetIntegerv");
+            load(bgl_.GetBooleanv, "glGetBooleanv");
+            load(bgl_.IsEnabled, "glIsEnabled");
+            load(bgl_.GetError, "glGetError");
+            load(bgl_.GetString, "glGetString");
+            load(bgl_.Enable, "glEnable");
+            load(bgl_.Disable, "glDisable");
+            load(bgl_.Viewport, "glViewport");
+            load(bgl_.ColorMask, "glColorMask");
+            load(bgl_.PixelStorei, "glPixelStorei");
+            load(bgl_.GenTextures, "glGenTextures");
+            load(bgl_.DeleteTextures, "glDeleteTextures");
+            load(bgl_.BindTexture, "glBindTexture");
+            load(bgl_.TexParameteri, "glTexParameteri");
+            load(bgl_.TexImage2D, "glTexImage2D");
+            load(bgl_.DrawArrays, "glDrawArrays");
+            if (!ok) Log("[draw] impossibile risolvere le funzioni base OpenGL");
+            return ok;
+        }
+
+        using GlContext = void*;
+        GlContext CurrentGlContext() {
+            if (!EnsureBaseGl()) return nullptr;
+            if (CGLContextObj ctx = CGLGetCurrentContext()) return static_cast<void*>(ctx);
+            if (g_usingGla && bgl_.GetString && bgl_.GetString(GL_VERSION) != nullptr) {
+                return reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+            }
+            return nullptr;
+        }
+#define GL_BASE(fn) bgl_.fn
 #endif
 
         constexpr int kSuper = 4, kFirst = 32, kLast = kDiscordLogo, kGlyphs = kLast - kFirst + 1;
@@ -108,6 +188,9 @@ namespace Draw {
 
         GlContext g_context = nullptr;
         bool g_compatible = false, g_core = false;
+#ifdef __APPLE__
+        int g_targetFbo = 0;
+#endif
         std::list<Atlas> g_atlases;
         Atlas* g_atlas = nullptr;
 
@@ -125,9 +208,9 @@ namespace Draw {
             if (g_batch.empty()) return;
             if (g_core) {
                 gl_.Uniform1i(g_texturedUniform, g_batchTextured ? 1 : 0);
-                if (g_batchTextured) glBindTexture(GL_TEXTURE_2D, g_batchTexture);
+                if (g_batchTextured) GL_BASE(BindTexture)(GL_TEXTURE_2D, g_batchTexture);
                 gl_.BufferData(kArrayBuffer, static_cast<ptrdiff_t>(g_batch.size() * sizeof(Vertex)), g_batch.data(), kStreamDraw);
-                glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(g_batch.size()));
+                GL_BASE(DrawArrays)(GL_TRIANGLES, 0, static_cast<GLsizei>(g_batch.size()));
             } else {
                 if (g_batchTextured) {
                     glEnable(GL_TEXTURE_2D);
@@ -336,20 +419,20 @@ namespace Draw {
 #endif
 
             Flush();
-            glGenTextures(1, &atlas.texture);
-            glBindTexture(GL_TEXTURE_2D, atlas.texture);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+            GL_BASE(GenTextures)(1, &atlas.texture);
+            GL_BASE(BindTexture)(GL_TEXTURE_2D, atlas.texture);
+            GL_BASE(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            GL_BASE(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            GL_BASE(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+            GL_BASE(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
             GLint unpack = 0;
-            if (glBindBuffer_) { glGetIntegerv(kPixelUnpackBinding, &unpack); glBindBuffer_(kPixelUnpackBuffer, 0); }
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-            glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-            if (g_core) glTexImage2D(GL_TEXTURE_2D, 0, kR8, atlas.size, atlas.size, 0, GL_RED, GL_UNSIGNED_BYTE, alpha.data());
-            else glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, atlas.size, atlas.size, 0, GL_ALPHA, GL_UNSIGNED_BYTE, alpha.data());
+            if (glBindBuffer_) { GL_BASE(GetIntegerv)(kPixelUnpackBinding, &unpack); glBindBuffer_(kPixelUnpackBuffer, 0); }
+            GL_BASE(PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
+            GL_BASE(PixelStorei)(GL_UNPACK_ROW_LENGTH, 0);
+            GL_BASE(PixelStorei)(GL_UNPACK_SKIP_ROWS, 0);
+            GL_BASE(PixelStorei)(GL_UNPACK_SKIP_PIXELS, 0);
+            if (g_core) GL_BASE(TexImage2D)(GL_TEXTURE_2D, 0, kR8, atlas.size, atlas.size, 0, GL_RED, GL_UNSIGNED_BYTE, alpha.data());
+            else GL_BASE(TexImage2D)(GL_TEXTURE_2D, 0, GL_ALPHA, atlas.size, atlas.size, 0, GL_ALPHA, GL_UNSIGNED_BYTE, alpha.data());
             if (glBindBuffer_) glBindBuffer_(kPixelUnpackBuffer, static_cast<GLuint>(unpack));
         }
 
@@ -362,7 +445,7 @@ namespace Draw {
             } else {
                 Flush();
                 while (g_atlases.size() >= 4) {
-                    glDeleteTextures(1, &g_atlases.back().texture);
+                    GL_BASE(DeleteTextures)(1, &g_atlases.back().texture);
                     g_atlases.pop_back();
                 }
                 g_atlases.emplace_front();
@@ -526,8 +609,8 @@ void main() {
             g_atlasUniform = gl_.GetUniformLocation(g_program, "atlas");
 
             GLint vao = 0, buffer = 0;
-            glGetIntegerv(kVertexArrayBinding, &vao);
-            glGetIntegerv(kArrayBufferBinding, &buffer);
+            GL_BASE(GetIntegerv)(kVertexArrayBinding, &vao);
+            GL_BASE(GetIntegerv)(kArrayBufferBinding, &buffer);
             gl_.GenVertexArrays(1, &g_vao);
             gl_.GenBuffers(1, &g_vbo);
             gl_.BindVertexArray(g_vao);
@@ -538,35 +621,41 @@ void main() {
             for (GLuint i = 0; i < 3; ++i) gl_.EnableVertexAttribArray(i);
             gl_.BindVertexArray(static_cast<GLuint>(vao));
             glBindBuffer_(kArrayBuffer, static_cast<GLuint>(buffer));
-            glGetError();
+            GL_BASE(GetError)();
             return true;
         }
 
         void BeginCore(int w, int h) {
             CoreState& s = g_saved;
-            glGetIntegerv(kCurrentProgram, &s.program);
-            glGetIntegerv(kVertexArrayBinding, &s.vao);
-            glGetIntegerv(kArrayBufferBinding, &s.buffer);
-            glGetIntegerv(kActiveTexture, &s.activeTexture);
+            GL_BASE(GetIntegerv)(kCurrentProgram, &s.program);
+            GL_BASE(GetIntegerv)(kVertexArrayBinding, &s.vao);
+            GL_BASE(GetIntegerv)(kArrayBufferBinding, &s.buffer);
+            GL_BASE(GetIntegerv)(kActiveTexture, &s.activeTexture);
             glActiveTexture_(kTexture0);
-            glGetIntegerv(GL_TEXTURE_BINDING_2D, &s.texture);
+            GL_BASE(GetIntegerv)(GL_TEXTURE_BINDING_2D, &s.texture);
             s.sampler = 0;
-            if (glBindSampler_) glGetIntegerv(kSamplerBinding, &s.sampler);
-            glGetIntegerv(kFramebufferBinding, &s.framebuffer);
-            glGetIntegerv(GL_VIEWPORT, s.viewport);
+            if (glBindSampler_) GL_BASE(GetIntegerv)(kSamplerBinding, &s.sampler);
+            if (glBindFramebuffer_) {
+                GL_BASE(GetIntegerv)(kFramebufferBinding, &s.framebuffer);
+            }
+            GL_BASE(GetIntegerv)(GL_VIEWPORT, s.viewport);
             const GLenum blend[6] = { kBlendSrcRgb, kBlendDstRgb, kBlendSrcAlpha, kBlendDstAlpha, kBlendEquationRgb, kBlendEquationAlpha };
-            for (int i = 0; i < 6; ++i) glGetIntegerv(blend[i], &s.blend[i]);
-            for (int i = 0; i < 5; ++i) glGetIntegerv(kUnpack[i], &s.unpack[i]);
-            glGetBooleanv(GL_COLOR_WRITEMASK, s.colorMask);
-            for (int i = 0; i < 9; ++i) s.enabled[i] = glIsEnabled(kCoreCaps[i]);
+            for (int i = 0; i < 6; ++i) GL_BASE(GetIntegerv)(blend[i], &s.blend[i]);
+            for (int i = 0; i < 5; ++i) GL_BASE(GetIntegerv)(kUnpack[i], &s.unpack[i]);
+            GL_BASE(GetBooleanv)(GL_COLOR_WRITEMASK, s.colorMask);
+            for (int i = 0; i < 9; ++i) s.enabled[i] = GL_BASE(IsEnabled)(kCoreCaps[i]);
 
+#ifdef __APPLE__
+            if (g_targetFbo >= 0) glBindFramebuffer_(kDrawFramebuffer, static_cast<GLuint>(g_targetFbo));
+#else
             glBindFramebuffer_(kDrawFramebuffer, 0);
-            glViewport(0, 0, w, h);
-            for (int i = 1; i < 9; ++i) glDisable(kCoreCaps[i]);
-            glEnable(GL_BLEND);
+#endif
+            GL_BASE(Viewport)(0, 0, w, h);
+            for (int i = 1; i < 9; ++i) GL_BASE(Disable)(kCoreCaps[i]);
+            GL_BASE(Enable)(GL_BLEND);
             gl_.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             gl_.BlendEquationSeparate(kFuncAdd, kFuncAdd);
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            GL_BASE(ColorMask)(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             if (glBindSampler_) glBindSampler_(0, 0);
             glUseProgram_(g_program);
             gl_.BindVertexArray(g_vao);
@@ -577,16 +666,16 @@ void main() {
 
         void EndCore() {
             const CoreState& s = g_saved;
-            for (int i = 0; i < 9; ++i) (s.enabled[i] ? glEnable : glDisable)(kCoreCaps[i]);
+            for (int i = 0; i < 9; ++i) (s.enabled[i] ? GL_BASE(Enable) : GL_BASE(Disable))(kCoreCaps[i]);
             gl_.BlendFuncSeparate(s.blend[0], s.blend[1], s.blend[2], s.blend[3]);
             gl_.BlendEquationSeparate(s.blend[4], s.blend[5]);
-            glColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
-            for (int i = 0; i < 4; ++i) glPixelStorei(kUnpack[i], s.unpack[i]);
+            GL_BASE(ColorMask)(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+            for (int i = 0; i < 4; ++i) GL_BASE(PixelStorei)(kUnpack[i], s.unpack[i]);
             glBindBuffer_(kPixelUnpackBuffer, static_cast<GLuint>(s.unpack[4]));
-            glViewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+            GL_BASE(Viewport)(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
             glBindFramebuffer_(kDrawFramebuffer, static_cast<GLuint>(s.framebuffer));
             if (glBindSampler_) glBindSampler_(0, static_cast<GLuint>(s.sampler));
-            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(s.texture));
+            GL_BASE(BindTexture)(GL_TEXTURE_2D, static_cast<GLuint>(s.texture));
             glActiveTexture_(static_cast<GLenum>(s.activeTexture));
             glBindBuffer_(kArrayBuffer, static_cast<GLuint>(s.buffer));
             gl_.BindVertexArray(static_cast<GLuint>(s.vao));
@@ -608,13 +697,13 @@ void main() {
             LoadGl(glBindBuffer_, "glBindBuffer");
             LoadGl(glBindSampler_, "glBindSampler");
             GLint profile = 0;
-            glGetIntegerv(kContextProfileMask, &profile);
-            glGetError();
+            GL_BASE(GetIntegerv)(kContextProfileMask, &profile);
+            GL_BASE(GetError)();
             g_core = (profile & kCoreProfileBit) != 0;
 #ifdef __APPLE__
             if (!g_core) {
-                const GLubyte* ver = glGetString(GL_VERSION);
-                if (ver && ver[0] >= '3' && ver[0] <= '9') g_core = true;
+                const GLubyte* ver = GL_BASE(GetString)(GL_VERSION);
+                if (g_usingGla || (ver && ver[0] >= '3' && ver[0] <= '9')) g_core = true;
             }
 #endif
             g_compatible = !g_core || (LoadCore() && CreateCoreObjects());
@@ -633,8 +722,15 @@ void main() {
             BeginCore(w, h);
             return true;
         }
-        if (glUseProgram_) { glGetIntegerv(kCurrentProgram, &g_savedProgram); glUseProgram_(0); }
-        if (glBindFramebuffer_) { glGetIntegerv(kFramebufferBinding, &g_savedFramebuffer); glBindFramebuffer_(kFramebuffer, 0); }
+        if (glUseProgram_) { GL_BASE(GetIntegerv)(kCurrentProgram, &g_savedProgram); glUseProgram_(0); }
+        if (glBindFramebuffer_) {
+            GL_BASE(GetIntegerv)(kFramebufferBinding, &g_savedFramebuffer);
+#ifdef __APPLE__
+            if (g_targetFbo >= 0) glBindFramebuffer_(kFramebuffer, static_cast<GLuint>(g_targetFbo));
+#else
+            glBindFramebuffer_(kFramebuffer, 0);
+#endif
+        }
         glPushAttrib(GL_ALL_ATTRIB_BITS);
         glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
 
@@ -667,7 +763,7 @@ void main() {
         Flush();
         if (g_core) {
             EndCore();
-            glGetError();
+            GL_BASE(GetError)();
             return;
         }
         glMatrixMode(GL_MODELVIEW); glPopMatrix();
@@ -677,12 +773,12 @@ void main() {
         glPopAttrib();
         if (glBindFramebuffer_) glBindFramebuffer_(kFramebuffer, static_cast<GLuint>(g_savedFramebuffer));
         if (glUseProgram_) glUseProgram_(static_cast<GLuint>(g_savedProgram));
-        glGetError();
+        GL_BASE(GetError)();
     }
 
     void Release() {
         if (CurrentGlContext() == g_context && g_context) {
-            for (const Atlas& a : g_atlases) glDeleteTextures(1, &a.texture);
+            for (const Atlas& a : g_atlases) GL_BASE(DeleteTextures)(1, &a.texture);
             if (g_program) gl_.DeleteProgram(g_program);
             if (g_vbo) gl_.DeleteBuffers(1, &g_vbo);
             if (g_vao) gl_.DeleteVertexArrays(1, &g_vao);
@@ -692,6 +788,10 @@ void main() {
         g_atlas = nullptr;
         g_context = nullptr;
     }
+
+#ifdef __APPLE__
+    void SetTargetFramebuffer(int fbo) { g_targetFbo = fbo; }
+#endif
 
     float ScreenW() { return g_w; }
     float ScreenH() { return g_h; }

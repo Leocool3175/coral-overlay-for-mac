@@ -7,6 +7,10 @@ namespace Draw {
     bool Begin(int w, int h);
     void End();
     void Release();
+#ifdef __APPLE__
+    // fbo >= 0: bind that draw framebuffer; fbo < 0: keep currently bound framebuffer.
+    void SetTargetFramebuffer(int fbo);
+#endif
 
     float ScreenW();
     float ScreenH();

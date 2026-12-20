@@ -21,6 +21,11 @@ namespace Game {
             "net/minecraft/client/network/NetHandlerPlayClient", "net/minecraft/util/Session",
             "net/minecraft/client/gui/GuiPlayerInfo", nullptr, "net/minecraft/scoreboard/ScorePlayerTeam",
             "net/minecraft/world/World", "net/minecraft/client/multiplayer/WorldClient", "net/minecraft/scoreboard/Scoreboard" };
+        constexpr ClassNames kOrnithe18 = { "1.8.9, Fabric/Ornithe", "net/minecraft/client/Minecraft",
+            "net/minecraft/unmapped/C_85740840", "net/minecraft/unmapped/C_63704535",
+            "net/minecraft/unmapped/C_88014908", "net/minecraft/unmapped/C_87604186",
+            "net/minecraft/unmapped/C_97147141", "net/minecraft/unmapped/C_95231345",
+            "net/minecraft/unmapped/C_97595263" };
         constexpr ClassNames kSchemes[] = {
             { "1.8.9, net.minecraft.*", "net/minecraft/client/Minecraft", "net/minecraft/client/gui/GuiScreen",
               "net/minecraft/client/gui/GuiChat", "net/minecraft/client/network/NetHandlerPlayClient",
@@ -66,7 +71,11 @@ namespace Game {
             return match;
         }
 
-        jmethodID MethodOfType(jclass cls, const std::string& sig, std::initializer_list<const char*> preferred) {
+        jmethodID MethodOfType(JNIEnv* env, jclass cls, const std::string& sig, std::initializer_list<const char*> preferred) {
+            for (const char* p : preferred) {
+                jmethodID direct = env->GetMethodID(cls, p, sig.c_str());
+                if (!Java::ClearException(env) && direct) return direct;
+            }
             jint count = 0;
             jmethodID* methods = nullptr;
             if (Java::jvmti->GetClassMethods(cls, &count, &methods) != JVMTI_ERROR_NONE) return nullptr;
@@ -208,7 +217,10 @@ namespace Game {
             return Java::ClearException(env) ? nullptr : static_cast<jclass>(c);
         };
 
-        if (names->minecraft == std::string(kMcp17.minecraft) && !load(names->playerInfo)) names = &kMcp17;
+        if (names->minecraft == std::string(kMcp17.minecraft) && !load(names->playerInfo)) {
+            if (load(kOrnithe18.playerInfo)) names = &kOrnithe18;
+            else names = &kMcp17;
+        }
         jclass guiScreen = need(load(names->guiScreen), "GuiScreen");
         jclass guiChat = need(load(names->guiChat), "GuiChat");
         jclass netHandler = need(load(names->netHandler), "NetHandlerPlayClient");
@@ -217,50 +229,52 @@ namespace Game {
         if (ok) {
             g_instance = instance;
             g_currentScreen = need(FieldOfType(minecraft, Ref(names->guiScreen), false), "currentScreen");
-            g_displayScreen = need(MethodOfType(minecraft, "(" + Ref(names->guiScreen) + ")V",
-                { "a", "func_147108_a", "displayGuiScreen" }), "displayGuiScreen");
-            g_getNetHandler = need(MethodOfType(minecraft, "()" + Ref(names->netHandler),
-                { "u", "func_147114_u", "getNetHandler" }), "getNetHandler");
+            g_displayScreen = need(MethodOfType(env, minecraft, "(" + Ref(names->guiScreen) + ")V",
+                { "a", "func_147108_a", "displayGuiScreen", "m_52715402" }), "displayGuiScreen");
+            g_getNetHandler = need(MethodOfType(env, minecraft, "()" + Ref(names->netHandler),
+                { "u", "func_147114_u", "getNetHandler", "m_55181026" }), "getNetHandler");
             if (names->Is17()) {
                 g_playerList = need(FieldOfType(netHandler, "Ljava/util/List;", false), "playerInfoList");
                 g_entryText = need(FieldOfType(playerInfo, "Ljava/lang/String;", false), "GuiPlayerInfo.name");
             } else {
-                g_getPlayers = need(MethodOfType(netHandler, "()Ljava/util/Collection;",
-                    { "d", "func_175106_d", "getPlayerInfoMap" }), "getPlayerInfoMap");
-                g_infoProfile = need(MethodOfType(playerInfo, kProfileSig,
-                    { "a", "func_178845_a", "getGameProfile" }), "NetworkPlayerInfo.getGameProfile");
+                g_getPlayers = need(MethodOfType(env, netHandler, "()Ljava/util/Collection;",
+                    { "d", "func_175106_d", "getPlayerInfoMap", "m_14477822" }), "getPlayerInfoMap");
+                g_infoProfile = need(MethodOfType(env, playerInfo, kProfileSig,
+                    { "a", "func_178845_a", "getGameProfile", "m_15269411" }), "NetworkPlayerInfo.getGameProfile");
             }
-            g_getSession = need(MethodOfType(minecraft, "()" + Ref(names->session),
-                { "L", "func_110432_I", "getSession" }), "getSession");
-            g_sessionProfile = need(MethodOfType(session, kProfileSig,
-                { "e", "func_148256_e", "getProfile" }), "Session.getProfile");
+            g_getSession = need(MethodOfType(env, minecraft, "()" + Ref(names->session),
+                { "L", "func_110432_I", "getSession", "m_69521290" }), "getSession");
+            g_sessionProfile = need(MethodOfType(env, session, kProfileSig,
+                { "e", "func_148256_e", "getProfile", "m_57854410" }), "Session.getProfile");
             jclass collection = env->FindClass("java/util/Collection");
             g_toArray = need(env->GetMethodID(collection, "toArray", "()[Ljava/lang/Object;"), "Collection.toArray");
         }
         if (ok) {
             if (jclass component = names->Is17() ? nullptr : load(names->chatComponent)) {
-                g_formattedText = MethodOfType(component, "()Ljava/lang/String;", { "d", "func_150254_d", "getFormattedText" });
-                if (g_formattedText) g_infoDisplayName = MethodOfType(playerInfo, "()" + Ref(names->chatComponent),
-                    { "k", "func_178854_k", "getDisplayName" });
+                g_formattedText = MethodOfType(env, component, "()Ljava/lang/String;",
+                    { "d", "func_150254_d", "getFormattedText", "m_42269114" });
+                if (g_formattedText) g_infoDisplayName = MethodOfType(env, playerInfo, "()" + Ref(names->chatComponent),
+                    { "k", "func_178854_k", "getDisplayName", "m_93267006" });
             }
             if (jclass team = load(names->team)) {
-                g_teamFormat = MethodOfType(team, "(Ljava/lang/String;)Ljava/lang/String;", { "d", "func_142053_d", "formatString" });
-                if (g_teamFormat && !names->Is17()) g_infoTeam = MethodOfType(playerInfo, "()" + Ref(names->team),
-                    { "i", "func_178850_i", "getPlayerTeam" });
+                g_teamFormat = MethodOfType(env, team, "(Ljava/lang/String;)Ljava/lang/String;",
+                    { "d", "func_142053_d", "formatString", "m_37562640" });
+                if (g_teamFormat && !names->Is17()) g_infoTeam = MethodOfType(env, playerInfo, "()" + Ref(names->team),
+                    { "i", "func_178850_i", "getPlayerTeam", "m_04726704" });
             }
             if (names->Is17()) {
                 jclass world = load(names->world), scoreboard = load(names->scoreboard);
                 g_world = FieldOfType(minecraft, Ref(names->worldClient), false);
-                if (world) g_getScoreboard = MethodOfType(world, "()" + Ref(names->scoreboard),
+                if (world) g_getScoreboard = MethodOfType(env, world, "()" + Ref(names->scoreboard),
                     { "W", "func_96441_U", "getScoreboard" });
-                if (scoreboard && g_teamFormat && g_world && g_getScoreboard) g_teamOf = MethodOfType(scoreboard,
+                if (scoreboard && g_teamFormat && g_world && g_getScoreboard) g_teamOf = MethodOfType(env, scoreboard,
                     "(Ljava/lang/String;)" + Ref(names->team), { "i", "func_96509_i", "getPlayersTeam" });
             }
             if (names->Is17() ? !g_teamOf : !g_infoDisplayName || !g_infoTeam) Log("[game] gradi e colori dei nomi non disponibili del tutto");
         }
         if (ok) {
             const std::string code = ScreenClassBytes(kMenuClassName, names->guiScreen, "()V",
-                { "d", "func_73868_f", "doesGuiPauseGame" });
+                { "d", "func_73868_f", "doesGuiPauseGame", "m_94022149" });
             jclass menu = env->DefineClass(kMenuClassName, loader, reinterpret_cast<const jbyte*>(code.data()),
                 static_cast<jsize>(code.size()));
             if (Java::ClearException(env) || !menu) menu = load(kMenuClassName);
