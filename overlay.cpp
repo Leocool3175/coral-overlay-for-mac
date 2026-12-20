@@ -1,9 +1,9 @@
-#include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <map>
@@ -20,6 +20,7 @@
 #include "game.h"
 #include "logger.h"
 #include "name_tag.h"
+#include "platform.h"
 
 namespace Overlay {
     namespace {
@@ -39,7 +40,7 @@ namespace Overlay {
         struct Cached { bool found; bool disguised; CoralStats::Stats st; time_t at; };
 
         bool g_open = false;
-        ULONGLONG g_lastRefresh = 0;
+        uint64_t g_lastRefresh = 0;
         std::string g_self;
         std::atomic<unsigned> g_gen{ 0 };
 
@@ -246,7 +247,7 @@ namespace Overlay {
     }
 
     void Update(JNIEnv* env) {
-        const ULONGLONG now = GetTickCount64();
+        const uint64_t now = Platform::NowMs();
         if (!g_open || now - g_lastRefresh < 1500) return;
         g_lastRefresh = now;
         Refresh(env);

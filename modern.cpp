@@ -365,6 +365,7 @@ namespace Modern {
                 Mappings::SetRuntime(Mappings::Runtime::Mojang);
                 return Resolve(env, named, "nomi Mojang");
             }
+            if (!intermediary && AtLeast(g_version, 26, 1, 0)) return Result::NotLoaded;
             if (!LoadNames(env, intermediary)) return Result::Unsupported;
             if (intermediary) {
                 Mappings::SetRuntime(Mappings::Runtime::Intermediary);

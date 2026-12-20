@@ -1,4 +1,7 @@
 #include "frame.h"
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include "config.h"
 #include "draw.h"
 #include "game.h"
@@ -10,8 +13,11 @@
 
 namespace Frame {
     namespace {
-        const HANDLE g_stopped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::mutex g_stopMx;
+        std::condition_variable g_stopCv;
+        bool g_stopped = false;
         bool g_windowReleased = false;
+        bool g_menuWasOpen = false;
 
         void Stop(JNIEnv* env) {
             Menu::OnClosed();
@@ -20,28 +26,44 @@ namespace Frame {
             g_windowReleased = Input::Detach();
             Game::Release(env);
             Java::Release();
-            SetEvent(g_stopped);
+            {
+                std::lock_guard<std::mutex> lock(g_stopMx);
+                g_stopped = true;
+            }
+            g_stopCv.notify_all();
         }
     }
 
-    bool WaitStopped(DWORD ms) { return WaitForSingleObject(g_stopped, ms) == WAIT_OBJECT_0; }
+    bool WaitStopped(uint32_t ms) {
+        std::unique_lock<std::mutex> lock(g_stopMx);
+        if (ms == 0) return g_stopped;
+        return g_stopCv.wait_for(lock, std::chrono::milliseconds(ms), [] { return g_stopped; });
+    }
+
     bool WindowReleased() { return g_windowReleased; }
 
-    void OnFrame(HDC dc) {
-        if (WaitStopped(0)) return;
-        const HWND hwnd = WindowFromDC(dc);
-        RECT rect{};
-        if (!hwnd || !IsWindowVisible(hwnd) || !GetClientRect(hwnd, &rect) || rect.right < 64 || rect.bottom < 64) return;
+    void Reset() {
+        {
+            std::lock_guard<std::mutex> lock(g_stopMx);
+            g_stopped = false;
+            g_windowReleased = false;
+        }
+        g_menuWasOpen = false;
+        Menu::Reset();
+    }
+
+    void OnFrame(NativeWindow window, int width, int height) {
+        if (!window || width < 64 || height < 64 || WaitStopped(0)) return;
         JNIEnv* env = Java::CurrentEnv();
         if (!env || env->PushLocalFrame(32) != JNI_OK) return;
 
-        Input::Attach(hwnd);
+        Input::Attach(window);
         Game::Screen screen = Game::CurrentScreen(env);
         const Input::State input = Input::Take();
 
         for (int vk : input.keys) {
             if (screen == Game::Screen::Menu && Menu::OnKey(vk)) continue;
-            if (vk == VK_OEM_PERIOD || vk == VK_DECIMAL) {
+            if (vk == Platform::kKeyPeriod || vk == Platform::kKeyDecimal) {
                 if (screen == Game::Screen::Menu) Game::CloseScreen(env);
                 else if (screen == Game::Screen::None) Game::OpenMenu(env);
                 screen = Game::CurrentScreen(env);
@@ -50,24 +72,23 @@ namespace Frame {
             }
         }
 
-        static bool menuWasOpen = false;
         const bool menuOpen = screen == Game::Screen::Menu;
-        if (menuOpen && !menuWasOpen) {
-            Input::SyncMouse(hwnd);
+        if (menuOpen && !g_menuWasOpen) {
+            Input::SyncMouse(window);
             Menu::OnOpened();
-        } else if (!menuOpen && menuWasOpen) {
+        } else if (!menuOpen && g_menuWasOpen) {
             Menu::OnClosed();
         }
 
         Overlay::Update(env);
 
         const bool showTable = Overlay::IsOpen() && (screen == Game::Screen::None || screen == Game::Screen::Chat);
-        if ((menuOpen || showTable) && Draw::Begin(rect.right, rect.bottom)) {
-            if (menuOpen) Menu::Draw(env, menuWasOpen ? input : Input::State{});
+        if ((menuOpen || showTable) && Draw::Begin(width, height)) {
+            if (menuOpen) Menu::Draw(env, g_menuWasOpen ? input : Input::State{});
             else Overlay::DrawTable();
             Draw::End();
         }
-        menuWasOpen = menuOpen;
+        g_menuWasOpen = menuOpen;
 
         if (Menu::UnloadRequested()) {
             Stop(env);

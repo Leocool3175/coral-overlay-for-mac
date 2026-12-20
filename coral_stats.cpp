@@ -1,38 +1,11 @@
 #include "coral_stats.h"
-#include <windows.h>
-#include <winhttp.h>
 #include <string>
 #include <cstdio>
 #include <cstdlib>
+#include "http.h"
 #include "logger.h"
 
-#pragma comment(lib, "winhttp.lib")
-
-static const wchar_t* kApiHost = L"www.coralmc.it";
-static const std::wstring kApiPath = L"/api/v1/stats/";
-
-struct WinHttpHandle {
-    HINTERNET h = nullptr;
-    explicit WinHttpHandle(HINTERNET handle) : h(handle) {}
-    ~WinHttpHandle() { if (h) WinHttpCloseHandle(h); }
-    WinHttpHandle(const WinHttpHandle&) = delete;
-    WinHttpHandle& operator=(const WinHttpHandle&) = delete;
-    explicit operator bool() const { return h != nullptr; }
-};
-
-static void EnsureSystemRoot() {
-    wchar_t value[MAX_PATH];
-    if (GetEnvironmentVariableW(L"SystemRoot", value, MAX_PATH) > 0) return;
-    const UINT len = GetSystemWindowsDirectoryW(value, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        SetEnvironmentVariableW(L"SystemRoot", value);
-        Log("[coral] SystemRoot mancante nell'ambiente: ripristinata");
-    }
-}
-
-static std::string LastErrorText(const char* step) {
-    return std::string(step) + " fallito (errore " + std::to_string(GetLastError()) + ")";
-}
+static const char* kApiBase = "https://www.coralmc.it/api/v1/stats/";
 
 static bool IsJsonWhitespace(char c) {
     return c == ' ' || c == 9 || c == 10 || c == 13;
@@ -120,66 +93,14 @@ static bool JsonRawString(const std::string& object, const std::string& key, std
 }
 
 static bool ApiGet(const std::string& path, std::string& outBody, int& outStatus) {
-    outBody.clear();
-    outStatus = 0;
-    EnsureSystemRoot();
-
-    WinHttpHandle session(WinHttpOpen(L"CoralOverlay", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session) {
-        session.h = WinHttpOpen(L"CoralOverlay", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
-    if (!session) { outBody = LastErrorText("WinHttpOpen"); return false; }
-    WinHttpSetTimeouts(session.h, 10000, 10000, 15000, 15000);
-
-    WinHttpHandle connect(WinHttpConnect(session.h, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
-    if (!connect) { outBody = LastErrorText("WinHttpConnect"); return false; }
-
-    const std::wstring fullPath = kApiPath + std::wstring(path.begin(), path.end());
-    WinHttpHandle request(WinHttpOpenRequest(connect.h, L"GET", fullPath.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
-    if (!request) { outBody = LastErrorText("WinHttpOpenRequest"); return false; }
-
-    if (!WinHttpSendRequest(request.h, L"Accept: application/json\r\n", static_cast<DWORD>(-1L),
-            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        outBody = LastErrorText("WinHttpSendRequest");
+    Http::Response resp;
+    if (!Http::Request(std::string(kApiBase) + path, resp, 1024 * 1024, "Accept: application/json")) {
+        outBody = resp.error;
+        outStatus = 0;
         return false;
     }
-    if (!WinHttpReceiveResponse(request.h, nullptr)) {
-        outBody = LastErrorText("WinHttpReceiveResponse");
-        return false;
-    }
-
-    DWORD status = 0;
-    DWORD size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
-        outBody = LastErrorText("WinHttpQueryHeaders");
-        return false;
-    }
-
-    std::string body;
-    for (;;) {
-        DWORD available = 0;
-        if (!WinHttpQueryDataAvailable(request.h, &available)) {
-            outBody = LastErrorText("WinHttpQueryDataAvailable");
-            return false;
-        }
-        if (available == 0) break;
-        if (body.size() + available > 1024 * 1024) { outBody = "risposta troppo grande"; return false; }
-        const size_t offset = body.size();
-        body.resize(offset + available);
-        DWORD read = 0;
-        if (!WinHttpReadData(request.h, body.data() + offset, available, &read)) {
-            outBody = LastErrorText("WinHttpReadData");
-            return false;
-        }
-        body.resize(offset + read);
-    }
-
-    outStatus = static_cast<int>(status);
-    outBody = std::move(body);
+    outStatus = resp.status;
+    outBody = std::move(resp.body);
     return true;
 }
 

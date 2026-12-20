@@ -24,7 +24,11 @@ namespace RenderHook {
             ++g_inside;
             if (!inside) {
                 inside = true;
-                Frame::OnFrame(dc);
+                const HWND hwnd = WindowFromDC(dc);
+                RECT rect{};
+                if (hwnd && IsWindowVisible(hwnd) && GetClientRect(hwnd, &rect)) {
+                    Frame::OnFrame(hwnd, rect.right, rect.bottom);
+                }
                 inside = false;
             }
             const BOOL result = g_original.load()(dc);

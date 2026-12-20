@@ -5,6 +5,9 @@
 !/CoralOverlay.slnx
 !/CoralOverlay.vcxproj
 !/CoralOverlay.vcxproj.filters
+!/CMakeLists.txt
+!/attach.sh
 !/*.cpp
+!/*.mm
 !/*.h
 !/include/

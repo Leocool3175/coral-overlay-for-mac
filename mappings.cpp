@@ -6,6 +6,7 @@
 #include "http.h"
 #include "logger.h"
 #include "mappings.h"
+#include "platform.h"
 
 namespace Mappings {
     namespace {
@@ -17,8 +18,8 @@ namespace Mappings {
         constexpr size_t kMaxMappings = 64u * 1024 * 1024;
 
         bool ReadFile(const std::string& path, std::string& out) {
-            FILE* f = nullptr;
-            if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return false;
+            FILE* f = Platform::OpenFile(path.c_str(), "rb");
+            if (!f) return false;
             out.clear();
             char buf[64 * 1024];
             size_t n;
@@ -29,8 +30,8 @@ namespace Mappings {
 
         bool WriteFile(const std::string& path, const std::string& data) {
             const std::string temp = path + ".tmp";
-            FILE* f = nullptr;
-            if (fopen_s(&f, temp.c_str(), "wb") != 0 || !f) return false;
+            FILE* f = Platform::OpenFile(temp.c_str(), "wb");
+            if (!f) return false;
             const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
             fclose(f);
             return ok && (std::remove(path.c_str()), std::rename(temp.c_str(), path.c_str()) == 0);

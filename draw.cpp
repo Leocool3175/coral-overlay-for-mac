@@ -1,5 +1,19 @@
+#ifdef _WIN32
 #include <windows.h>
 #include <GL/gl.h>
+#pragma comment(lib, "opengl32.lib")
+#pragma comment(lib, "gdi32.lib")
+#elif defined(__APPLE__)
+#define GL_SILENCE_DEPRECATION 1
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreText/CoreText.h>
+#include <dlfcn.h>
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -9,9 +23,6 @@
 #include "draw.h"
 #include "discord_logo.h"
 #include "logger.h"
-
-#pragma comment(lib, "opengl32.lib")
-#pragma comment(lib, "gdi32.lib")
 
 namespace Draw {
     namespace {
@@ -55,7 +66,7 @@ namespace Draw {
             void(APIENTRY* DeleteVertexArrays)(GLsizei, const GLuint*);
             void(APIENTRY* GenBuffers)(GLsizei, GLuint*);
             void(APIENTRY* DeleteBuffers)(GLsizei, const GLuint*);
-            void(APIENTRY* BufferData)(GLenum, INT_PTR, const void*, GLenum);
+            void(APIENTRY* BufferData)(GLenum, ptrdiff_t, const void*, GLenum);
             void(APIENTRY* VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
             void(APIENTRY* EnableVertexAttribArray)(GLuint);
             void(APIENTRY* BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
@@ -64,11 +75,26 @@ namespace Draw {
         GLuint g_program = 0, g_vao = 0, g_vbo = 0;
         GLint g_screenUniform = -1, g_texturedUniform = -1, g_atlasUniform = -1;
 
+#ifdef _WIN32
+        using GlContext = HGLRC;
+        GlContext CurrentGlContext() { return wglGetCurrentContext(); }
+
         template <class F> void LoadGl(F& out, const char* name) {
             const PROC p = wglGetProcAddress(name);
             const auto v = reinterpret_cast<INT_PTR>(p);
             out = v >= -1 && v <= 3 ? nullptr : reinterpret_cast<F>(p);
         }
+#else
+        using GlContext = CGLContextObj;
+        GlContext CurrentGlContext() { return CGLGetCurrentContext(); }
+
+        template <class F> void LoadGl(F& out, const char* name) {
+            static void* glLib = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_LAZY | RTLD_LOCAL);
+            void* sym = glLib ? dlsym(glLib, name) : nullptr;
+            if (!sym) sym = dlsym(RTLD_DEFAULT, name);
+            out = reinterpret_cast<F>(sym);
+        }
+#endif
 
         constexpr int kSuper = 4, kFirst = 32, kLast = kDiscordLogo, kGlyphs = kLast - kFirst + 1;
         struct FontSpec { float size; int weight; };
@@ -80,7 +106,7 @@ namespace Draw {
         struct Face { Glyph glyphs[kGlyphs][kSuper]; float advance[kGlyphs]; int height; };
         struct Atlas { int key, size, shifts; GLuint texture; Face faces[FontCount]; };
 
-        HGLRC g_context = nullptr;
+        GlContext g_context = nullptr;
         bool g_compatible = false, g_core = false;
         std::list<Atlas> g_atlases;
         Atlas* g_atlas = nullptr;
@@ -100,7 +126,7 @@ namespace Draw {
             if (g_core) {
                 gl_.Uniform1i(g_texturedUniform, g_batchTextured ? 1 : 0);
                 if (g_batchTextured) glBindTexture(GL_TEXTURE_2D, g_batchTexture);
-                gl_.BufferData(kArrayBuffer, static_cast<INT_PTR>(g_batch.size() * sizeof(Vertex)), g_batch.data(), kStreamDraw);
+                gl_.BufferData(kArrayBuffer, static_cast<ptrdiff_t>(g_batch.size() * sizeof(Vertex)), g_batch.data(), kStreamDraw);
                 glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(g_batch.size()));
             } else {
                 if (g_batchTextured) {
@@ -131,6 +157,7 @@ namespace Draw {
 
         int ScaleKey(float scale) { return (std::max)(1, static_cast<int>(std::lround(scale * 100))); }
 
+#ifdef _WIN32
         void DrawLogo(HDC dc, int left, int top, float side) {
             std::vector<POINT> points;
             for (const LogoPoint& p : kLogoPoints)
@@ -139,6 +166,22 @@ namespace Draw {
             SelectObject(dc, GetStockObject(NULL_PEN));
             PolyPolygon(dc, points.data(), kLogoParts, static_cast<int>(std::size(kLogoParts)));
         }
+#else
+        void DrawLogoCg(CGContextRef cg, int canvasH, int left, float top, float side) {
+            CGContextBeginPath(cg);
+            size_t idx = 0;
+            for (int count : kLogoParts) {
+                for (int i = 0; i < count; ++i, ++idx) {
+                    const CGFloat px = static_cast<CGFloat>(left) + kLogoPoints[idx].x * side / 2400.0f;
+                    const CGFloat py = static_cast<CGFloat>(canvasH) - (top + kLogoPoints[idx].y * side / 2400.0f);
+                    if (i == 0) CGContextMoveToPoint(cg, px, py);
+                    else CGContextAddLineToPoint(cg, px, py);
+                }
+                CGContextClosePath(cg);
+            }
+            CGContextEOFillPath(cg);
+        }
+#endif
 
         void Bake(Atlas& atlas, float scale) {
             atlas.size = scale > 1.2f ? 2048 : 1024;
@@ -146,6 +189,7 @@ namespace Draw {
             std::vector<unsigned char> alpha(static_cast<size_t>(atlas.size) * atlas.size);
 
             const int canvasW = static_cast<int>(40 * scale + 8) * kSuper, canvasH = static_cast<int>(40 * scale + 8) * kSuper;
+#ifdef _WIN32
             BITMAPINFO info{};
             info.bmiHeader.biSize = sizeof(info.bmiHeader);
             info.bmiHeader.biWidth = canvasW;
@@ -213,6 +257,83 @@ namespace Draw {
                 DeleteObject(bitmap);
             }
             DeleteDC(dc);
+#else
+            std::vector<unsigned char> canvas(static_cast<size_t>(canvasW) * canvasH, 0);
+            CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
+            CGContextRef cg = CGBitmapContextCreate(canvas.data(), canvasW, canvasH, 8, canvasW, colorSpace, kCGImageAlphaNone);
+            CGColorSpaceRelease(colorSpace);
+            if (cg) {
+                CGContextSetAllowsAntialiasing(cg, true);
+                CGContextSetShouldAntialias(cg, true);
+                CGContextSetAllowsFontSmoothing(cg, false);
+                CGContextSetShouldSmoothFonts(cg, false);
+                CGContextSetAllowsFontSubpixelPositioning(cg, true);
+                CGContextSetShouldSubpixelPositionFonts(cg, true);
+            }
+
+            int x = 1, y = 1;
+            for (int f = 0; f < FontCount; ++f) {
+                const CGFloat fontPx = static_cast<CGFloat>(kFonts[f].size * scale * kSuper);
+                const CTFontUIFontType uiType = kFonts[f].weight >= 600 ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem;
+                CTFontRef font = CTFontCreateUIFontForLanguage(uiType, fontPx, nullptr);
+                if (!font) font = CTFontCreateWithName(CFSTR("Helvetica Neue"), fontPx, nullptr);
+
+                const CGFloat ascent = font ? CTFontGetAscent(font) : fontPx * 0.8f;
+                const CGFloat descent = font ? CTFontGetDescent(font) : fontPx * 0.2f;
+                const int metricHeight = static_cast<int>(std::ceil(ascent + descent));
+                Face& face = atlas.faces[f];
+                face.height = (std::min)(metricHeight / kSuper + 1, canvasH / kSuper);
+                const int baseline = (static_cast<int>(std::lround(ascent)) + kSuper / 2) / kSuper;
+                const CGFloat cgBaselineY = static_cast<CGFloat>(canvasH - baseline * kSuper);
+
+                for (int c = 0; c < kGlyphs; ++c) {
+                    const UniChar ch = static_cast<UniChar>(kFirst + c);
+                    const float logo = kFonts[f].size * scale * kSuper * kLogoSize;
+                    CGGlyph cgGlyph = 0;
+                    bool hasGlyph = false;
+                    double advancePx = 0;
+                    if (ch == static_cast<UniChar>(kDiscordLogo)) {
+                        advancePx = std::lround(logo);
+                    } else if (font) {
+                        hasGlyph = CTFontGetGlyphsForCharacters(font, &ch, &cgGlyph, 1);
+                        CGSize adv{};
+                        if (hasGlyph) advancePx = CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &cgGlyph, &adv, 1);
+                    }
+                    face.advance[c] = static_cast<float>(advancePx) / kSuper;
+                    const int w = (std::min)(static_cast<int>(std::ceil(advancePx)) / kSuper + 4, canvasW / kSuper);
+                    for (int shift = 0; shift < kSuper; ++shift) {
+                        Glyph& g = face.glyphs[c][shift];
+                        if (shift >= atlas.shifts) { g = face.glyphs[c][0]; continue; }
+                        if (x + w + 1 > atlas.size) { x = 1; y += face.height + 1; }
+                        g = { static_cast<short>(x), static_cast<short>(y), static_cast<short>(w) };
+                        if (!cg || y + face.height + 1 > atlas.size) { g.w = 0; continue; }
+                        std::memset(canvas.data(), 0, static_cast<size_t>(face.height * kSuper) * canvasW);
+                        CGContextSetGrayFillColor(cg, 1.0, 1.0);
+                        if (ch == static_cast<UniChar>(kDiscordLogo)) {
+                            DrawLogoCg(cg, canvasH, kSuper + shift, (face.height * kSuper - logo) * 0.5f, logo);
+                        } else if (hasGlyph) {
+                            const CGPoint pos = CGPointMake(static_cast<CGFloat>(kSuper + shift), cgBaselineY);
+                            CTFontDrawGlyphs(font, &cgGlyph, &pos, 1, cg);
+                        }
+                        for (int gy = 0; gy < face.height; ++gy) {
+                            for (int gx = 0; gx < w; ++gx) {
+                                int sum = 0;
+                                for (int sy = 0; sy < kSuper; ++sy)
+                                    for (int sx = 0; sx < kSuper; ++sx)
+                                        sum += canvas[(gy * kSuper + sy) * canvasW + gx * kSuper + sx];
+                                alpha[static_cast<size_t>(y + gy) * atlas.size + x + gx] = static_cast<unsigned char>(
+                                    std::lround(255.0 * std::pow(sum / (255.0 * kSuper * kSuper), 0.75)));
+                            }
+                        }
+                        x += w + 1;
+                    }
+                }
+                x = 1;
+                y += face.height + 1;
+                if (font) CFRelease(font);
+            }
+            if (cg) CGContextRelease(cg);
+#endif
 
             Flush();
             glGenTextures(1, &atlas.texture);
@@ -474,7 +595,7 @@ void main() {
     }
 
     bool Begin(int w, int h) {
-        const HGLRC context = wglGetCurrentContext();
+        const GlContext context = CurrentGlContext();
         if (!context) return false;
         if (context != g_context) {
             g_context = context;
@@ -490,6 +611,12 @@ void main() {
             glGetIntegerv(kContextProfileMask, &profile);
             glGetError();
             g_core = (profile & kCoreProfileBit) != 0;
+#ifdef __APPLE__
+            if (!g_core) {
+                const GLubyte* ver = glGetString(GL_VERSION);
+                if (ver && ver[0] >= '3' && ver[0] <= '9') g_core = true;
+            }
+#endif
             g_compatible = !g_core || (LoadCore() && CreateCoreObjects());
             if (g_core) Log(g_compatible ? "[draw] contesto OpenGL core: disegno con lo shader"
                 : "[draw] contesto OpenGL core: impossibile preparare il disegno");
@@ -554,7 +681,7 @@ void main() {
     }
 
     void Release() {
-        if (wglGetCurrentContext() == g_context) {
+        if (CurrentGlContext() == g_context && g_context) {
             for (const Atlas& a : g_atlases) glDeleteTextures(1, &a.texture);
             if (g_program) gl_.DeleteProgram(g_program);
             if (g_vbo) gl_.DeleteBuffers(1, &g_vbo);

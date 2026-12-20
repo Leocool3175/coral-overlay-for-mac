@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <sstream>
 #include "logger.h"
+#include "platform.h"
 
 namespace Config {
     namespace {
@@ -43,8 +44,8 @@ namespace Config {
         Settings g_settings = Defaults();
 
         bool ReadFile(const std::string& path, std::string& out) {
-            FILE* f = nullptr;
-            if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return false;
+            FILE* f = Platform::OpenFile(path.c_str(), "rb");
+            if (!f) return false;
             char buf[1024];
             size_t n;
             while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && out.size() < 64 * 1024) out.append(buf, n);
@@ -188,8 +189,8 @@ namespace Config {
     }
 
     void Save() {
-        FILE* f = nullptr;
-        if (fopen_s(&f, DataFile("config.txt").c_str(), "wb") != 0 || !f) {
+        FILE* f = Platform::OpenFile(DataFile("config.txt").c_str(), "wb");
+        if (!f) {
             Log("[config] salvataggio fallito");
             return;
         }

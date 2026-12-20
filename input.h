@@ -1,6 +1,6 @@
 #pragma once
-#include <windows.h>
 #include <vector>
+#include "platform.h"
 
 namespace Input {
     enum class Mode {
@@ -8,7 +8,7 @@ namespace Input {
         Game,
         Menu,
     };
-    void Attach(HWND hwnd);
+    void Attach(NativeWindow window);
     bool Detach();
     bool Busy();
     void SetMode(Mode mode, int overlayKey, bool capturing);
@@ -21,5 +21,8 @@ namespace Input {
         std::vector<int> keys;
     };
     State Take();
-    void SyncMouse(HWND hwnd);
+    void SyncMouse(NativeWindow window);
+#ifdef __APPLE__
+    void UpdateSurfaceSize(NativeWindow view, float boundsW, float boundsH, int fbW, int fbH);
+#endif
 }

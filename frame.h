@@ -1,9 +1,11 @@
 #pragma once
-#include <windows.h>
+#include <cstdint>
+#include "platform.h"
 
 namespace Frame {
-    void OnFrame(HDC dc);
+    void OnFrame(NativeWindow window, int width, int height);
 
-    bool WaitStopped(DWORD ms);
+    bool WaitStopped(uint32_t ms);
     bool WindowReleased();
+    void Reset();
 }

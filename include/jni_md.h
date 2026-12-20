@@ -26,6 +26,7 @@
 #ifndef _JAVASOFT_JNI_MD_H_
 #define _JAVASOFT_JNI_MD_H_
 
+#ifdef _WIN32
 #ifndef JNIEXPORT
   #define JNIEXPORT __declspec(dllexport)
 #endif
@@ -35,5 +36,22 @@
 typedef int jint;
 typedef long long jlong;
 typedef signed char jbyte;
+#else
+#ifndef JNIEXPORT
+  #define JNIEXPORT __attribute__((visibility("default")))
+#endif
+#ifndef JNIIMPORT
+  #define JNIIMPORT __attribute__((visibility("default")))
+#endif
+#define JNICALL
+
+typedef int jint;
+#ifdef _LP64
+typedef long jlong;
+#else
+typedef long long jlong;
+#endif
+typedef signed char jbyte;
+#endif
 
 #endif /* !_JAVASOFT_JNI_MD_H_ */

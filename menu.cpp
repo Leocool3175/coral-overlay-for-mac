@@ -1,6 +1,6 @@
-#include <windows.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include "menu.h"
@@ -9,6 +9,7 @@
 #include "draw.h"
 #include "game.h"
 #include "overlay.h"
+#include "platform.h"
 
 namespace Menu {
     namespace {
@@ -55,7 +56,7 @@ namespace Menu {
         float g_screenW = 0, g_screenH = 0;
         bool g_capturingKey = false;
         bool g_unload = false;
-        ULONGLONG g_openedAt = 0, g_lastFrame = 0;
+        uint64_t g_openedAt = 0, g_lastFrame = 0;
         float g_switches[Config::StatCount + 1] = {};
         bool g_snapSwitches = true;
 
@@ -63,7 +64,7 @@ namespace Menu {
         int g_band = -1;
         Box g_popover{};
         int g_heldButton = -1;
-        ULONGLONG g_repeatAt = 0;
+        uint64_t g_repeatAt = 0;
         double g_hue = 0, g_sat = 0, g_val = 0;
 
         Input::State g_input;
@@ -287,7 +288,7 @@ namespace Menu {
             const float cx = b.x + b.w / 2, cy = b.y + b.h / 2;
             Draw::Line(cx - 4, cy, cx + 4, cy, 1.5f, kText);
             if (plus) Draw::Line(cx, cy - 4, cx, cy + 4, 1.5f, kText);
-            const ULONGLONG now = GetTickCount64();
+            const uint64_t now = Platform::NowMs();
             if (Clicked(b)) {
                 g_heldButton = id;
                 g_repeatAt = now + 400;
@@ -452,7 +453,7 @@ namespace Menu {
     }
 
     void OnOpened() {
-        g_openedAt = g_lastFrame = GetTickCount64();
+        g_openedAt = g_lastFrame = Platform::NowMs();
         g_drag = Drag::None;
         g_target = -1;
         g_capturingKey = false;
@@ -466,18 +467,19 @@ namespace Menu {
     }
 
     bool UnloadRequested() { return g_unload; }
+    void Reset() { g_unload = false; g_drag = Drag::None; g_target = -1; g_capturingKey = false; }
 
     bool IsCapturingKey() { return g_capturingKey; }
 
     bool OnKey(int vk) {
         if (!g_capturingKey) return false;
         if (Config::IsValidKey(vk)) Cfg().key = vk;
-        if (Config::IsValidKey(vk) || vk == VK_ESCAPE) g_capturingKey = false;
+        if (Config::IsValidKey(vk) || vk == Platform::kKeyEscape) g_capturingKey = false;
         return true;
     }
 
     void Draw(JNIEnv* env, const Input::State& input) {
-        const ULONGLONG now = GetTickCount64();
+        const uint64_t now = Platform::NowMs();
         g_dt = (std::min)(0.1f, (now - g_lastFrame) / 1000.0f);
         g_lastFrame = now;
         g_input = input;
